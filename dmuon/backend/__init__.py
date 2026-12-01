@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from functools import lru_cache
 from importlib import import_module
+import logging
+from threading import Lock
 from types import ModuleType
 from typing import TYPE_CHECKING
 
@@ -15,6 +17,13 @@ if TYPE_CHECKING:
 
 
 _COMPUTE_BACKENDS = ("auto", "torch", "tilelang")
+_TILELANG_INSTALL_HINT = (
+    "Build upstream TileLang v0.1.15 with USE_ASCEND=ON and USE_CUDA=OFF, "
+    "and activate the matching CANN environment. See docs/getting-started/installation.md."
+)
+_logger = logging.getLogger(__name__)
+_tilelang_fallback_lock = Lock()
+_tilelang_fallback_warned = False
 
 
 def normalize_compute_backend(compute_backend: str) -> str:
@@ -33,13 +42,32 @@ def _is_950dt(index: int) -> bool:
 
 
 @lru_cache(maxsize=1)
-def _tilelang_available() -> bool:
+def _tilelang_import_error() -> str | None:
     try:
-        import_module("tilelang")
-        import_module("tilelang.ascend.language")
-    except ImportError:
-        return False
-    return True
+        import_module("dmuon.backend.tilelang.compute")
+    except (ImportError, OSError, RuntimeError) as exc:
+        # TileLang v0.1.15 reports a missing core library before calling dlopen.
+        if isinstance(exc, RuntimeError) and str(exc).partition("\n")[0] != (
+            "Cannot find libraries: libtilelang.so"
+        ):
+            raise
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def _warn_tilelang_fallback(error: str) -> None:
+    global _tilelang_fallback_warned
+    with _tilelang_fallback_lock:
+        if _tilelang_fallback_warned:
+            return
+        _tilelang_fallback_warned = True
+    _logger.warning(
+        "TileLang could not load on Ascend 950DT (%s). "
+        "compute_backend='auto' is using the Torch backend. %s "
+        "Set compute_backend='torch' to select Torch explicitly and silence this notice.",
+        error,
+        _TILELANG_INSTALL_HINT,
+    )
 
 
 def use_tilelang(device: torch.device, compute_backend: str = "auto") -> bool:
@@ -56,7 +84,7 @@ def use_tilelang(device: torch.device, compute_backend: str = "auto") -> bool:
     Raises:
         ValueError: If the backend name is invalid or TileLang is requested on
             a device other than Ascend 950DT.
-        RuntimeError: If TileLang is explicitly requested but not installed.
+        RuntimeError: If TileLang is explicitly requested but cannot be loaded.
     """
     choice = normalize_compute_backend(compute_backend)
     if choice == "torch":
@@ -69,14 +97,16 @@ def use_tilelang(device: torch.device, compute_backend: str = "auto") -> bool:
         if choice == "tilelang":
             raise ValueError("compute_backend='tilelang' requires an Ascend 950DT")
         return False
-    available = _tilelang_available()
-    if choice == "tilelang" and not available:
+    error = _tilelang_import_error()
+    if error is None:
+        return True
+    if choice == "tilelang":
         raise RuntimeError(
             "compute_backend='tilelang' requires TileLang with Ascend support. "
-            "Build the unmodified TileLang v0.1.15 sources with USE_ASCEND=ON; "
-            "see docs/getting-started/installation.md."
+            f"Could not load the TileLang backend ({error}). {_TILELANG_INSTALL_HINT}"
         )
-    return available
+    _warn_tilelang_fallback(error)
+    return False
 
 
 def resolve_compute_backend(device: torch.device, compute_backend: str = "auto") -> ModuleType:

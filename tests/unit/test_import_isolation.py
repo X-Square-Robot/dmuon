@@ -29,7 +29,7 @@ def test_import_keeps_torch_device_apis_and_optional_dependencies_isolated(hide_
         # Internal adapters are shipped by DMuon. On CUDA they must be
         # allowed to load and handle their missing external dependencies.
         blocked = (('cutlass', 'quack') if genuine_cuda else cuda_optional)
-        blocked += ('torch_npu.contrib.transfer_to_npu',)
+        blocked += ('torch_npu.contrib.transfer_to_npu', 'tilelang', 'dmuon.backend.tilelang.compute')
         attempted_optional_imports = []
 
         class RejectOptionalDependencies(importlib.abc.MetaPathFinder):
@@ -48,6 +48,8 @@ def test_import_keeps_torch_device_apis_and_optional_dependencies_isolated(hide_
         )
         assert 'torch_npu.contrib.transfer_to_npu' not in sys.modules
         assert not any(name.startswith('torch_npu.contrib.transfer_to_npu')
+                       for name in attempted_optional_imports)
+        assert not any(name.startswith(('tilelang', 'dmuon.backend.tilelang.compute'))
                        for name in attempted_optional_imports)
         if not genuine_cuda:
             assert not attempted_optional_imports, attempted_optional_imports

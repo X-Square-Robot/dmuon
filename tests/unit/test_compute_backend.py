@@ -15,7 +15,7 @@ def test_selector_defaults_to_tilelang_on_950dt_and_honors_torch_override(monkey
     fast = object()
     monkeypatch.setattr(tilelang, "compute", fast, raising=False)
     monkeypatch.setattr(backend, "_is_950dt", lambda index: index == 1)
-    monkeypatch.setattr(backend, "_tilelang_available", lambda: True)
+    monkeypatch.setattr(backend, "_tilelang_import_error", lambda: None)
     target = SimpleNamespace(type="npu", index=1)
     other = SimpleNamespace(type="npu", index=0)
     assert backend.resolve_compute_backend(target) is fast
@@ -81,13 +81,69 @@ def test_public_newton_schulz_forwards_configuration(monkeypatch):
     assert ns.direct_newton_schulz(matrix, 1, 1e-4, coeffs) == (matrix, 1, 1e-4, coeffs)
 
 
-def test_missing_tilelang_auto_falls_back_and_explicit_request_is_actionable(monkeypatch):
-    monkeypatch.setattr(backend, "_is_950dt", lambda _index: True)
-    monkeypatch.setattr(backend, "_tilelang_available", lambda: False)
+@pytest.mark.parametrize(
+    ("error_type", "message"),
+    [
+        (ImportError, "tilelang is missing"),
+        (OSError, "libascendcl.so could not load"),
+        (RuntimeError, "Cannot find libraries: libtilelang.so\nList of candidates:\n/opt/tilelang"),
+    ],
+)
+def test_tilelang_load_error_falls_back_once_and_explicit_request_fails(
+    monkeypatch, caplog, error_type, message
+):
+    import_attempts = []
+
+    def fail_to_import(module):
+        import_attempts.append(module)
+        raise error_type(message)
+
+    monkeypatch.setattr(backend, "_is_950dt", lambda index: index == 1)
+    monkeypatch.setattr(backend, "_tilelang_fallback_warned", False)
+    monkeypatch.setattr(backend, "import_module", fail_to_import)
+    dispatch = import_module("dmuon.optim.syrk_dispatch")
     target = SimpleNamespace(type="npu", index=1)
-    assert backend.resolve_compute_backend(target) is reference
-    with pytest.raises(RuntimeError, match="USE_ASCEND=ON"):
-        backend.resolve_compute_backend(target, compute_backend="tilelang")
+    monkeypatch.setattr(dispatch, "default_device", lambda: target)
+
+    backend._tilelang_import_error.cache_clear()
+    try:
+        # These selections must not probe the optional backend or warn.
+        assert backend.resolve_compute_backend(target, compute_backend="torch") is reference
+        assert backend.resolve_compute_backend(torch.device("cuda:0")) is reference
+        assert backend.resolve_compute_backend(SimpleNamespace(type="npu", index=0)) is reference
+        assert not import_attempts
+        assert not caplog.records
+
+        with pytest.raises(RuntimeError, match="USE_ASCEND=ON") as caught:
+            backend.resolve_compute_backend(target, compute_backend="tilelang")
+        assert message in str(caught.value)
+        assert not caplog.records
+
+        assert backend.resolve_compute_backend(target) is reference
+        assert backend.resolve_compute_backend(target) is reference
+        assert dispatch.get_backend_status()["compute_backend"] == "torch"
+        assert import_attempts == ["dmuon.backend.tilelang.compute"]
+        notices = [record.getMessage() for record in caplog.records if record.name == backend.__name__]
+        assert len(notices) == 1
+        assert message in notices[0]
+        assert "USE_ASCEND=ON" in notices[0]
+        assert "compute_backend='torch'" in notices[0]
+    finally:
+        backend._tilelang_import_error.cache_clear()
+
+
+def test_tilelang_probe_propagates_unexpected_errors(monkeypatch):
+    def fail_to_import(module):
+        raise RuntimeError("unexpected error in the selected backend")
+
+    monkeypatch.setattr(backend, "import_module", fail_to_import)
+    monkeypatch.setattr(backend, "_is_950dt", lambda index: True)
+    backend._tilelang_import_error.cache_clear()
+    try:
+        with pytest.raises(RuntimeError, match="unexpected error in the selected backend"):
+            backend.resolve_compute_backend(SimpleNamespace(type="npu", index=1))
+    finally:
+        backend._tilelang_import_error.cache_clear()
 
 
 def test_explicit_cublas_uses_torch_while_npu_auto_can_use_tilelang(monkeypatch):

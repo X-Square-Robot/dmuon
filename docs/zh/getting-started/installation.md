@@ -110,11 +110,22 @@ DMUON_BUILD_FAST_CLIP=0 pip install -e . --no-build-isolation
 NPU 设备。DMuon 优化器、参数策略、梯度裁剪与检查点 API 和 CUDA 使用相同接口。
 不要为 DMuon 导入 `torch_npu.contrib.transfer_to_npu`。
 
-Ascend 950DT 默认使用 TileLang 计算后端。在训练环境中用 `USE_ASCEND=ON` 和
-`USE_CUDA=OFF` 编译上游 TileLang。使用 `dmuon.Muon(..., compute_backend="torch")`
-可选择原生 PyTorch 实现，使用 `compute_backend="tilelang"` 则要求 TileLang 可用，
-不会静默回退。独立的 Newton–Schulz 和分桶裁剪 API 也接受同名参数。
-参见[上游构建说明](https://github.com/tile-ai/tilelang/blob/v0.1.15/tilelang/ascend/README.md)
+昇腾 950DT 的默认设置 `compute_backend="auto"` 会在 TileLang 可加载时启用它。
+在训练环境中用 `USE_ASCEND=ON` 和 `USE_CUDA=OFF` 编译上游 TileLang v0.1.15。
+如果 TileLang 模块或共享库加载失败，`"auto"` 会在每个进程中记录一次警告并使用
+Torch。使用 `dmuon.Muon(..., compute_backend="torch")` 可以直接选择 Torch 并
+关闭这条警告。使用 `compute_backend="tilelang"` 时，构造优化器就会检查后端
+能否加载。独立的 Newton–Schulz 和分桶裁剪 API 也接受同名参数。
+
+激活 CANN 环境后，检查默认计算设备的自动选择结果：
+
+```bash
+python -c "import torch_npu, dmuon; print(dmuon.get_backend_status())"
+```
+
+确认输出中的 `device_type` 为 `"npu"`、`compute_backend` 为 `"tilelang"`。
+该命令显示默认选择结果。首次遇到新的张量形状时，TileLang 会 JIT 编译相应内核，
+因此第一次优化器更新可能耗时较长。参见[上游构建说明](https://github.com/tile-ai/tilelang/blob/v0.1.15/tilelang/ascend/README.md)
 和 [950DT 实测](../guides/ascend-tilelang.md)。
 
 ### 原生 FSDP2 集成

@@ -1,6 +1,13 @@
 # Ascend 950DT optimizer benchmark
 
-On Ascend 950DT, `dmuon.Muon` uses TileLang by default when its Ascend modules are installed. Automatic selection falls back to PyTorch if TileLang is unavailable. Set `dmuon.Muon(..., compute_backend="torch")` to force PyTorch or `dmuon.Muon(..., compute_backend="tilelang")` to require TileLang and receive an actionable error when it is missing. Standalone Newton–Schulz and bucket-clipping APIs accept the same optional `compute_backend` argument. Explicit `kernel="cublas"` and `deterministic=True` are CUDA-only and raise on Ascend; CUDA uses its existing backend selection. [Installation](../getting-started/installation.md)
+On Ascend 950DT, `dmuon.Muon` uses TileLang by default when it can load.
+Automatic selection warns once per process and uses Torch if TileLang cannot
+load. Set `compute_backend="torch"` to choose Torch on Ascend or
+`compute_backend="tilelang"` to require TileLang when constructing the
+optimizer. Standalone Newton–Schulz and bucket-clipping APIs accept the same
+optional argument. Gram Newton–Schulz raises on Ascend when configured to
+force cuBLAS or CUDA deterministic mode. CUDA keeps its existing dispatch.
+[Installation and backend check](../getting-started/installation.md#ascend-950dt-experimental)
 
 ## Complete optimizer step
 

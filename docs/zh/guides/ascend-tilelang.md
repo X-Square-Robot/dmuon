@@ -1,6 +1,11 @@
 # 昇腾 950DT 优化器基准测试
 
-在昇腾 950DT 上，安装 TileLang 昇腾模块后，`dmuon.Muon` 默认使用 TileLang；未安装时自动回退到 PyTorch。使用 `dmuon.Muon(..., compute_backend="torch")` 可强制使用 PyTorch，使用 `dmuon.Muon(..., compute_backend="tilelang")` 则要求 TileLang 可用，缺失时会给出可操作的错误。独立的 Newton–Schulz 和分桶裁剪 API 也接受同名可选参数 `compute_backend`。显式 `kernel="cublas"` 和 `deterministic=True` 仅支持 CUDA，在昇腾上会报错；CUDA 沿用已有的后端选择方式。[安装指南](../getting-started/installation.md)
+在昇腾 950DT 上，`dmuon.Muon` 默认在 TileLang 可加载时启用它。加载失败时，
+自动模式会在每个进程中记录一次警告并使用 Torch。设置 `compute_backend="torch"`
+可在昇腾上直接选择 Torch。设置 `compute_backend="tilelang"` 会在构造优化器时
+要求 TileLang 可用。独立的 Newton–Schulz 和分桶裁剪 API 也接受同名参数。
+在昇腾上，Gram Newton–Schulz 强制使用 cuBLAS 或 CUDA 确定性模式时会报错。
+CUDA 沿用现有分发规则。[安装与后端检查](../getting-started/installation.md)
 
 ## 完整优化器更新
 
