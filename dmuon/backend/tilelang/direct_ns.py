@@ -6,7 +6,6 @@ does not replace that expression with a raw-accumulator polynomial epilogue.
 """
 
 from collections import OrderedDict
-import os
 import threading
 
 import torch
@@ -16,6 +15,8 @@ import tilelang.ascend.language as T
 
 from .dispatch import cached_kernel, store_kernel
 from .kernels import elementwise as ew, deep_wrapper as dg
+
+_WORKSPACE_CACHE_BYTES = 2 * 1024**3
 
 _lock = threading.RLock()
 _workspaces = OrderedDict()
@@ -49,10 +50,12 @@ def _workspace(m, n, device):
         _workspaces.move_to_end(key)
         return _workspaces[key]
     ws = _Workspace(m, n, device)
-    budget = int(os.environ.get("DMUON_TILELANG_WORKSPACE_BYTES", 2 * 1024**3))
-    if ws.bytes <= budget:
+    if ws.bytes <= _WORKSPACE_CACHE_BYTES:
         _workspaces[key] = ws
-        while len(_workspaces) > 16 or sum(w.bytes for w in _workspaces.values()) > budget:
+        while (
+            len(_workspaces) > 16
+            or sum(w.bytes for w in _workspaces.values()) > _WORKSPACE_CACHE_BYTES
+        ):
             _workspaces.popitem(last=False)
     return ws
 

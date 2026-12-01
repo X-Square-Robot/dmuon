@@ -4,7 +4,7 @@ On Ascend 950DT, `dmuon.Muon` uses TileLang by default when its Ascend modules a
 
 ## Complete optimizer step
 
-The table reports milliseconds per owner-local update on one Ascend 950DT with CANN 9.3.0-beta.1, PyTorch 2.10.0+cpu and torch-npu 2.10.0.post4. The compiler was built from the unmodified upstream TileLang v0.1.15 tag. The measurements enabled Newton–Schulz graph replay (`DMUON_TILELANG_GRAPH=1`), which admits inputs of up to 4,194,304 elements and launches larger inputs directly. [Upstream compiler and build instructions](https://github.com/tile-ai/tilelang/blob/v0.1.15/tilelang/ascend/README.md)
+The table reports milliseconds per owner-local update on one Ascend 950DT with CANN 9.3.0-beta.1, PyTorch 2.10.0+cpu and torch-npu 2.10.0.post4. The compiler was built from the unmodified upstream TileLang v0.1.15 tag. The measurements used the default Newton–Schulz graph replay behavior. [Upstream compiler and build instructions](https://github.com/tile-ai/tilelang/blob/v0.1.15/tilelang/ascend/README.md)
 
 | Training workload | Owner-local parameters | Torch (ms) | TileLang (ms) | Speedup |
 |---|---|---:|---:|---:|
@@ -35,12 +35,17 @@ All ten cases passed. The benchmark checks relative L2 error against PyTorch aft
 | AdamW master weight | 1e-4 | 4.218e-7 |
 | Muon momentum and AdamW moments | 1e-4 | 1.354e-7 |
 
+## Newton–Schulz graph replay
+
+TileLang Gram Newton–Schulz graph replay is enabled by default. Set `DMUON_TILELANG_GRAPH=0` before launching training to run the same TileLang schedule with direct kernel launches.
+
+Graph capture admits inputs of up to 4,194,304 elements and uses a cache limit of 64 entries and an estimated 2 GiB. Calls that exceed the input limit or cannot fit a new graph into the cache launch the kernels directly. The Gram-space and direct-space workspace caches each have a 2 GiB budget, and the optimizer input cache has a 512 MiB budget. These are per-cache budgets. The Gram-space workspace and optimizer input caches can retain one entry even if it exceeds the budget, and total NPU memory use also includes live tensors and runtime allocations.
+
 ## Reproduce
 
 Run from the repository root with one available NPU. Each table row compares both backends in a fresh process. Use `--help` to list all cases.
 
 ```bash
-export DMUON_TILELANG_GRAPH=1
 python benchmarks/bench_ascend_step.py --case wall-oss-0.5-layer-1 --output layer.json
 python benchmarks/bench_ascend_step.py --case wall-oss-0.5-layer-1 \
   --include-embedding-shard --output layer-shard.json

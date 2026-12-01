@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-import os
 import threading
 import weakref
 
@@ -212,18 +211,6 @@ def _get_plan(tensors, segments, flags, chunk, device, stream):
         for t in tensors
     )
     key = (str(device), int(stream.npu_stream), chunk, tuple(segments), tuple(flags), signature)
-    # Indexed metadata plans key on template signatures (no data pointers);
-    # the mode must never alias an absolute plan entry.
-    # Indexed metadata binds fresh gradient addresses to a per-signature
-    # template through one gather kernel; under per-step address churn it
-    # saves the full host plan rebuild (measured 8.36 -> 6.31 ms/step on the
-    # rank2-shaped population).  Ineligible inputs fall back to
-    # the absolute plan inside build().
-    metadata_mode = os.environ.get("DMUON_TILELANG_CLIP_METADATA", "indexed")
-    if metadata_mode not in ("absolute", "indexed"):
-        raise ValueError("DMUON_TILELANG_CLIP_METADATA must be absolute or indexed")
-    if metadata_mode == "indexed":
-        key += ("indexed_metadata_v1",)
     plan = _plans.get(key)
     if plan is not None and all(ref() is t for ref, t in zip(plan.refs, tensors)):
         _plans.move_to_end(key)
@@ -233,14 +220,11 @@ def _get_plan(tensors, segments, flags, chunk, device, stream):
         raise RuntimeError(
             "TileLang segmented clip plan must be warmed on the capture stream first"
         )
-    if metadata_mode == "indexed":
-        # Conservative eligibility inside build(): every rejected input
-        # returns the absolute plan unchanged.
-        from .indexed_clip import build
+    from .indexed_clip import build
 
-        plan = build(tensors, segments, flags, chunk, device)
-    else:
-        plan = _build_plan(tensors, segments, flags, chunk, device)
+    # Indexed templates reuse metadata across allocation changes. Ineligible
+    # inputs still use the absolute plan through build().
+    plan = build(tensors, segments, flags, chunk, device)
     if plan.byte_size <= _PLAN_BYTES:
         _plans[key] = plan
         while len(_plans) > _PLAN_LIMIT or sum(p.byte_size for p in _plans.values()) > _PLAN_BYTES:

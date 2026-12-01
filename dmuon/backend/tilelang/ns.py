@@ -38,6 +38,12 @@ from .kernels import gemm as g
 from .kernels import deep_wrapper as dg
 from .dispatch import capture_kernel_handles
 
+_WORKSPACE_CACHE_BYTES = 2 * 1024**3
+_OPT_INPUT_CACHE_BYTES = 512 * 1024**2
+_GRAPH_CACHE_BYTES = 2 * 1024**3
+_GRAPH_CACHE_ENTRIES = 64
+_GRAPH_MAX_NUMEL = 4 * 1024**2
+
 
 class _Workspace:
     """Persistent per-shape buffers (fp16 iterates + fp32 scratch)."""
@@ -85,8 +91,10 @@ def _workspace(m: int, n: int, device, *, natural=False):
             factory = _NaturalWorkspace if natural else _Workspace
             ws = _workspaces[cache_key] = factory(m, n, device)
         _workspaces.move_to_end(cache_key)
-        budget = int(os.environ.get("DMUON_TILELANG_WORKSPACE_BYTES", 2 * 1024**3))
-        while len(_workspaces) > 1 and sum(_tensor_bytes(w) for w in _workspaces.values()) > budget:
+        while (
+            len(_workspaces) > 1
+            and sum(_tensor_bytes(w) for w in _workspaces.values()) > _WORKSPACE_CACHE_BYTES
+        ):
             _workspaces.popitem(last=False)
         return ws
 
@@ -127,46 +135,12 @@ class _NaturalWorkspace:
         self.f32 = e((M, N), device=device, dtype=torch.float32)
 
 
-def _momentum_norm_enabled() -> bool:
-    """Fuse the squared-partial reduction into the momentum pass."""
-    return os.environ.get("DMUON_TILELANG_MOMENTUM_NORM", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
-
-
-def _mn_a_enabled() -> bool:
-    """Staging-free transposed path (Gram via MN-major on the natural layout)."""
-    return os.environ.get("DMUON_TILELANG_MN_A", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-    )
-
-
 def _use_natural_layout(rows, cols):
-    return _mn_a_enabled() and rows > cols and rows % 16 == 0 and cols % 16 == 0
+    return rows > cols and rows % 16 == 0 and cols % 16 == 0
 
 
 def _pad16(v: int) -> int:
     return (v + 15) // 16 * 16
-
-
-def _symmetric_signature():
-    return tuple(
-        os.environ.get(name, default)
-        for name, default in (
-            ("DMUON_TILELANG_SYMMETRIC", "auto"),
-            ("DMUON_TILELANG_SYMMETRIC_MIRROR", "separate"),
-            ("DMUON_TILELANG_SYMMETRIC_CONFIG", ""),
-            ("DMUON_TILELANG_MIRROR_COUNTER", "0"),
-            ("DMUON_TILELANG_MIRROR_PADDING", "0"),
-            ("DMUON_TILELANG_MIRROR_SIMD", "0"),
-        )
-    )
 
 
 def _symmetric_beats_dense(m: int, k: int) -> bool:
@@ -183,107 +157,54 @@ def _symmetric_beats_dense(m: int, k: int) -> bool:
     Boundary evidence (WALL-OSS-0.5 replay): m=2560 square polys
     are net-positive in context, m<=2048 square polys are net-negative
     (each symmetric product adds a dependent mirror launch).
-    ``DMUON_TILELANG_SYMMETRIC_FORCE=1`` bypasses it for A/B measurements.
     """
-    if os.environ.get("DMUON_TILELANG_SYMMETRIC_FORCE", "0") == "1":
-        return True
     return m >= 2560 or m * k >= 12_000_000
 
 
-def _mn_b_enabled() -> bool:
-    """MN-major B for the final GEMM: drops transpose2d and x16_t.
-
-    Verified bitwise against the NT path (4 shapes, rel 0.0); the GEMM
-    itself costs the same (25us vs 26us at 1024x4096).
-    """
-    return os.environ.get("DMUON_TILELANG_MN_B", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
+def _try_symmetric(a, bt, c, out, alpha, beta, q=None, diag=0.0):
+    m, k = a.shape
+    tuned_square = m == k == 2048
+    if not tuned_square and not _symmetric_beats_dense(m, k):
+        return False
+    if m >= 2560:
+        block, mad_m, mad_n = 256, 128, 128
+    elif m >= 2048 and not tuned_square:
+        block, mad_m, mad_n = 160, 160, 80
+    else:
+        block, mad_m, mad_n = 128, 128, 128
+    cfg = dg.triangular_config(
+        m, k, block=block, mad_m=mad_m, mad_n=mad_n, epilogue_stages=1 if c is not None else 2
     )
-
-
-def _poly_pair_enabled() -> bool:
-    # Grouped two-problem poly launch; DMUON_TILELANG_POLY_PAIR=0 disables.
-    return os.environ.get("DMUON_TILELANG_POLY_PAIR", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
+    dg.symmetric_fp16(
+        a,
+        bt,
+        c,
+        out,
+        alpha=alpha,
+        beta=beta,
+        config=cfg,
+        mirror="fused" if tuned_square else "separate",
+        diag_out=q,
+        diag_add=diag,
+        mirror_padding=16 if tuned_square else 0,
+        mirror_simd=tuned_square,
     )
+    return True
 
 
-def _ns_ops():
-    """Gram/poly op selection.
+def _gram(a, bt, out):
+    if not _try_symmetric(a, bt, None, out, 1.0, 0.0):
+        dg.cast_fp16(a, bt, out)
 
-    ``auto`` (default) picks the lower+mirror profile exactly where the
-    measured cost model says it wins, and the dense DeepGEMM path elsewhere;
-    both are 100 % TileLang. ``gram``/``all`` force the symmetric profile for
-    the Gram only or for every product, and ``off`` keeps the dense path.
-    """
-    mode, mirror, geometry, counter, padding, simd = _symmetric_signature()
-    if mode in ("off", "0"):
-        return dg.cast_fp16, dg.poly_fp16, dg.poly_fp16_diag
-    if mode not in ("auto", "gram", "all") or mirror not in ("separate", "fused"):
-        raise ValueError("SYMMETRIC must be off/auto/gram/all and mirror separate/fused")
-    forced = tuple(map(int, geometry.split(","))) if geometry else None
 
-    def _symmetric(a, bt, c, out, alpha, beta, q=None, diag=0.0):
-        m, k = a.shape
-        tuned_square = mode == "auto" and not forced and m == k == 2048
-        if mode == "auto" and not tuned_square and not _symmetric_beats_dense(m, k):
-            return False
-        geometry = forced or (
-            (256, 128, 128) if m >= 2560 else ((160, 160, 80) if m >= 2048 else (128, 128, 128))
-        )
-        block, mad_m, mad_n = (128, 128, 128) if tuned_square else geometry
-        cfg = dg.triangular_config(
-            m, k, block=block, mad_m=mad_m, mad_n=mad_n, epilogue_stages=1 if c is not None else 2
-        )
-        dg.symmetric_fp16(
-            a,
-            bt,
-            c,
-            out,
-            alpha=alpha,
-            beta=beta,
-            config=cfg,
-            mirror="fused" if tuned_square else mirror,
-            diag_out=q,
-            diag_add=diag,
-            mirror_counter=counter == "1",
-            mirror_padding=16 if tuned_square else int(padding),
-            mirror_simd=tuned_square or simd == "1",
-        )
-        return True
+def _poly(a, bt, c, out, alpha, beta):
+    if not _try_symmetric(a, bt, c, out, alpha, beta):
+        dg.poly_fp16(a, bt, c, out, alpha, beta)
 
-    def _dense(a, bt, c, out, alpha, beta, q=None, diag=0.0):
-        if c is None:
-            dg.cast_fp16(a, bt, out, alpha)
-        elif q is None:
-            dg.poly_fp16(a, bt, c, out, alpha, beta)
-        else:
-            dg.poly_fp16_diag(a, bt, c, out, q, alpha, beta, diag)
 
-    def gram(a, bt, out):
-        if not _symmetric(a, bt, None, out, 1.0, 0.0):
-            dg.cast_fp16(a, bt, out)
-
-    def poly(a, bt, c, out, alpha, beta):
-        if not _symmetric(a, bt, c, out, alpha, beta):
-            dg.poly_fp16(a, bt, c, out, alpha, beta)
-
-    def poly_diag(a, bt, c, z, q, alpha, beta, diag):
-        if not _symmetric(a, bt, c, z, alpha, beta, q, diag):
-            dg.poly_fp16_diag(a, bt, c, z, q, alpha, beta, diag)
-
-    symmetric_poly = mode in ("auto", "all")
-    return (
-        gram,
-        poly if symmetric_poly else dg.poly_fp16,
-        poly_diag if symmetric_poly else dg.poly_fp16_diag,
-    )
+def _poly_diag(a, bt, c, z, q, alpha, beta, diag):
+    if not _try_symmetric(a, bt, c, z, alpha, beta, q, diag):
+        dg.poly_fp16_diag(a, bt, c, z, q, alpha, beta, diag)
 
 
 def _gram_newton_schulz_direct(
@@ -310,7 +231,6 @@ def _gram_newton_schulz_direct(
         )
 
     coefficients, restart_iterations = _resolve_defaults(coefficients, restart_iterations)
-    gram_op, poly_op, poly_diag_op = _ns_ops()
     original_dtype = G.dtype
     if G.ndim != 2:
         raise ValueError("Newton-Schulz expects a matrix")
@@ -359,21 +279,13 @@ def _gram_newton_schulz_direct(
         # The caller produced these while writing G; the sum of squares is
         # layout-invariant, so no second pass over the data is needed.
         partials = ctx_partials
-    mn_b = _mn_b_enabled() and not transposed and min(M, N) % 16 == 0 and max(M, N) % 16 == 0
+    mn_b = aligned and not transposed
     if not natural:
         alt = ws.x16_alt if mn_b else None
-    if natural:
-        ew.norm_stage2(X_f32, partials, ws.x16, eps)
-    elif aligned and mn_b:
-        # The MN-major final GEMM reads X16 in place, so the transposed
-        # copy that norm_stage2_t writes is never consumed.
+    if aligned:
+        # Both aligned layouts let the final GEMM read X16 in place.
         ew.norm_stage2(X_f32, partials, ws.x16, eps)
         x16, x16_t = ws.x16, None
-    elif aligned:
-        # Fused normalize + transposed store replaces the separate
-        # transpose2d pass (one launch and one X16 read saved per NS).
-        ew.norm_stage2_t(X_f32, partials, ws.x16, ws.x16_t, eps)
-        x16, x16_t = ws.x16, ws.x16_t
     else:
         x16_compact = torch.empty((m, n), device=G.device, dtype=torch.float16)
         ew.norm_stage2(X_f32, partials, x16_compact, eps)
@@ -393,7 +305,7 @@ def _gram_newton_schulz_direct(
     if natural:
         dg.syrk_aa(x16, r)
     else:
-        gram_op(x16, x16, r)
+        _gram(x16, x16, r)
 
     z = ws.z
     q, q2 = ws.q, ws.q2
@@ -421,12 +333,12 @@ def _gram_newton_schulz_direct(
             if natural:
                 dg.syrk_aa(x16, r)
             else:
-                gram_op(x16, x16, r)
+                _gram(x16, x16, r)
             q_valid = False
 
         # Dense raw-FP32 polynomial products need not remain bitwise
         # symmetric after rounding (independently observed for RZ/RZZ).
-        # The opt-in symmetric profile explicitly chooses lower+mirror;
+        # The symmetric profile explicitly chooses lower+mirror;
         # it is a separate numerical profile, not an assertion of exact
         # finite-precision commutation in the dense profile.
         # The pair kernel is validated on tail-free square geometries
@@ -436,7 +348,6 @@ def _gram_newton_schulz_direct(
         # squares; sub-block squares use block == m and stay eligible.
         pair_ready = (
             q_valid
-            and _poly_pair_enabled()
             and i < n_steps - 1
             and (i + 1) not in restart_iterations
             and r.shape == z.shape == q.shape
@@ -445,45 +356,35 @@ def _gram_newton_schulz_direct(
         if not q_valid:
             # Z and Q are written by the same fused epilogue; no separate
             # diag_add16 launch or extra GM pass is needed.
-            poly_diag_op(r, r, r, z, q, c, b, a)
+            _poly_diag(r, r, r, z, q, c, b, a)
             q_valid = True
         else:
-            poly_op(r, r, r, z, c, b)
+            _poly(r, r, r, z, c, b)
             if pair_ready:
                 # q_next = poly(Z, Q) and RZ = poly(R, Z) are independent
                 # once Z is fresh: one grouped launch replaces two
                 # (design + evidence in kernels/deepgemm/pair.py).
                 dg.poly_pair_fp16(z, q, q, q2, 1.0, a, r, z, r, rz, 1.0, a)
             else:
-                poly_op(z, q, q, q2, 1.0, a)
+                _poly(z, q, q, q2, 1.0, a)
             q, q2 = q2, q
 
         if i < n_steps - 1 and (i + 1) not in restart_iterations:
             if not pair_ready:
-                poly_op(r, z, r, rz, 1.0, a)
-            poly_op(rz, z, rz, r2, 1.0, a)
+                _poly(r, z, r, rz, 1.0, a)
+            _poly(rz, z, rz, r2, 1.0, a)
             r, r2 = r2, r
 
     # Final: update = fp32(Q @ X).
     if aligned and original_dtype == torch.float32:
         # Write directly into an independent output allocation: public NS
-        # results must not alias the reusable workspace.  For M > N inputs
-        # the swapped form X^T @ Q^T == (Q @ X)^T lands the transposed result
-        # in the GEMM epilogue itself, replacing the ws.f32 round trip plus
-        # the separate cast_transposed pass (per-element dot products are
-        # identical; only the output addressing changes).
+        # results must not alias the reusable workspace.
         out = torch.empty(M, N, device=G.device, dtype=original_dtype)
         if natural:
             # out (M, N) = Xw @ Q^T, straight from the natural layout.
             dg.gemm_fp32(x16, q, out)
-        elif transposed:
-            # (Q @ X)^T == X^T @ Q^T lands the transposed result directly in
-            # the epilogue, replacing the ws.f32 staging plus cast pass.
-            g.gemm_nt(x16_t, q, out)
-        elif mn_b:
-            dg.gemm_fp32_mn_b(q, x16, out)
         else:
-            g.gemm_nt(q, x16_t, out)
+            dg.gemm_fp32_mn_b(q, x16, out)
         return out
     if natural:
         dg.gemm_fp32(x16, q, ws.f32)
@@ -515,10 +416,9 @@ def optimizer_input(shape, dtype, device):
         if buf is None:
             buf = _OPT_INPUTS[key] = torch.empty(shape, dtype=dtype, device=device)
         _OPT_INPUTS.move_to_end(key)
-        budget = int(os.environ.get("DMUON_TILELANG_INPUT_BYTES", 512 * 1024**2))
         while (
             len(_OPT_INPUTS) > 1
-            and sum(t.numel() * t.element_size() for t in _OPT_INPUTS.values()) > budget
+            and sum(t.numel() * t.element_size() for t in _OPT_INPUTS.values()) > _OPT_INPUT_CACHE_BYTES
         ):
             _OPT_INPUTS.popitem(last=False)
         return buf
@@ -576,21 +476,17 @@ def graph_cache_status():
 
 
 def _graph_room(required):
-    budget = int(os.environ.get("DMUON_TILELANG_GRAPH_BYTES", 2 * 1024**3))
-    limit = int(os.environ.get("DMUON_TILELANG_GRAPH_ENTRIES", 64))
-    if required > budget or limit < 1:
-        return False
     # Strict admission, no eviction: evicting a completed graph to admit a
     # new shape makes the evicted shape re-capture on its next step, which
     # turned the steady state into a capture storm (WALL-OSS-0.5 replay,
     # 16M cap: 0.659x with constant re-capture and 17 GB peak).  Once the
     # budget is full, further shapes simply stay on the direct path.
-    if len(_GRAPH_CACHE) >= limit:
+    if len(_GRAPH_CACHE) >= _GRAPH_CACHE_ENTRIES:
         return False
-    return sum(e["bytes"] for e in _GRAPH_CACHE.values()) + required <= budget
+    return sum(e["bytes"] for e in _GRAPH_CACHE.values()) + required <= _GRAPH_CACHE_BYTES
 
 
-def _graph_enabled(G=None) -> bool:
+def _graph_enabled(G: torch.Tensor) -> bool:
     enabled = os.environ.get("DMUON_TILELANG_GRAPH", "1").strip().lower() not in (
         "0",
         "false",
@@ -603,12 +499,7 @@ def _graph_enabled(G=None) -> bool:
     # size cap: admitting every private input graphed the whole population
     # and thrashed the graph-workspace budget (WALL-OSS-0.5 replay,
     # 0.407x); capped private graphs stay small and launch-bound.
-    if not enabled:
-        return False
-    if G is None:
-        return True
-    limit = int(os.environ.get("DMUON_TILELANG_GRAPH_MAX_NUMEL", 4 * 1024 * 1024))
-    return G.numel() <= limit
+    return enabled and G.numel() <= _GRAPH_MAX_NUMEL
 
 
 def gram_newton_schulz_tilelang(
@@ -645,7 +536,6 @@ def gram_newton_schulz_tilelang(
         tuple(int(v) for v in restart_iterations),
         bool(deterministic),
         G.data_ptr() if private else None,
-        _symmetric_signature(),
     )
     with _GRAPH_LOCK:
         entry = _GRAPH_CACHE.get(key)
@@ -713,6 +603,5 @@ def gram_newton_schulz_tilelang(
         if not private:
             entry["stage"].copy_(G)
         entry["graph"].replay()
-        # Public calls always return independent storage, regardless of the
-        # historical GRAPH_COPY_OUT escape hatch.
+        # Public calls always return independent storage.
         return entry["output"] if private else entry["output"].clone()

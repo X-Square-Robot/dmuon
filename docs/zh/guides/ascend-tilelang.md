@@ -4,7 +4,7 @@
 
 ## 完整优化器更新
 
-下表是在单张昇腾 950DT 上执行一次本地归属参数更新的耗时，单位为毫秒。测试使用 CANN 9.3.0-beta.1、PyTorch 2.10.0+cpu 和 torch-npu 2.10.0.post4。编译器由未经修改的上游 TileLang v0.1.15 源码构建。本次测试启用了 Newton–Schulz 图回放（`DMUON_TILELANG_GRAPH=1`），元素数不超过 4,194,304 的输入可使用图回放，更大的输入直接启动内核。[上游编译器及构建说明](https://github.com/tile-ai/tilelang/blob/v0.1.15/tilelang/ascend/README.md)
+下表是在单张昇腾 950DT 上执行一次本地归属参数更新的耗时，单位为毫秒。测试使用 CANN 9.3.0-beta.1、PyTorch 2.10.0+cpu 和 torch-npu 2.10.0.post4。编译器由未经修改的上游 TileLang v0.1.15 源码构建。测试采用默认的 Newton–Schulz 图回放行为。[上游编译器及构建说明](https://github.com/tile-ai/tilelang/blob/v0.1.15/tilelang/ascend/README.md)
 
 | 训练任务 | 本地归属参数 | Torch（ms） | TileLang（ms） | 加速比 |
 |---|---|---:|---:|---:|
@@ -35,12 +35,17 @@
 | AdamW 主权重 | 1e-4 | 4.218e-7 |
 | Muon 动量和 AdamW 一阶、二阶矩 | 1e-4 | 1.354e-7 |
 
+## Newton–Schulz 图回放
+
+TileLang 的 Gram Newton–Schulz 默认开启图回放。启动训练前设置 `DMUON_TILELANG_GRAPH=0`，即可直接启动内核执行同一套 TileLang 计算流程。
+
+图捕获要求输入元素数不超过 4,194,304，图缓存最多保留 64 条记录，按估算用量设 2 GiB 准入上限。输入过大或缓存无法容纳新图时直接启动内核。Gram 空间与直接空间各有独立的工作区缓存，预算均为 2 GiB。优化器输入缓存的预算为 512 MiB。这些预算分别约束各个缓存。即使单条记录超出预算，Gram 空间工作区缓存和优化器输入缓存仍可各保留一条记录。NPU 总显存用量还包括正在使用的张量和运行时分配。
+
 ## 复现
 
 在仓库根目录用一张空闲 NPU 运行以下命令。表中每一行均在独立进程内对照两个后端。使用 `--help` 查看全部用例。
 
 ```bash
-export DMUON_TILELANG_GRAPH=1
 python benchmarks/bench_ascend_step.py --case wall-oss-0.5-layer-1 --output layer.json
 python benchmarks/bench_ascend_step.py --case wall-oss-0.5-layer-1 \
   --include-embedding-shard --output layer-shard.json

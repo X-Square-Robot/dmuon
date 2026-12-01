@@ -48,14 +48,8 @@ def momentum_input(grad, state, state_dtype, momentum, nesterov):
         buffer = torch.empty_like(grad, dtype=state_dtype)
     ns_dtype = torch.promote_types(grad.dtype, buffer.dtype) if nesterov else buffer.dtype
     value = ns.optimizer_input(grad.shape, ns_dtype, grad.device)
-    partials = None
-    if ns._momentum_norm_enabled():
-        partials = ns.optimizer_partials(value.numel(), value.device)
-        elementwise.momentum_norm(grad, buffer, value, partials, momentum, nesterov, init=init)
-    elif init:
-        elementwise.momentum_init(grad, buffer, value, momentum, nesterov)
-    else:
-        elementwise.momentum_fused(grad, buffer, value, momentum, nesterov)
+    partials = ns.optimizer_partials(value.numel(), value.device)
+    elementwise.momentum_norm(grad, buffer, value, partials, momentum, nesterov, init=init)
     if init:
         state["momentum_buffer"] = buffer
     with ns.optimizer_borrow(value, partials):
