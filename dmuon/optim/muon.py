@@ -104,7 +104,8 @@ class Muon(Optimizer):
             Recommended by original Muon paper and used by Moonlight.
         compute_backend: Owner-local arithmetic backend. ``"auto"`` (default)
             uses TileLang on eligible Ascend 950DT devices and the existing
-            backend elsewhere. ``"torch"`` forces the reference arithmetic;
+            backend elsewhere. ``"torch"`` selects the Torch paths on Ascend
+            and preserves CUDA dispatch.
             ``"tilelang"`` validates TileLang availability on Ascend 950DT
             during construction. This setting covers Muon, AdamW, NS, and
             optimizer gradient clipping.

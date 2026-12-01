@@ -64,31 +64,30 @@ Optional CUDA kernels: `pip install -e ".[syrk]"` (SM80) or
 **Ascend NPU (experimental):** activate CANN, then run
 `DMUON_BUILD_FAST_CLIP=0 pip install -e . --no-build-isolation`. Import `torch_npu`
 and use an `"npu"` device mesh with the `hccl` backend and the same public API.
-On 950DT, build TileLang v0.1.15 with `USE_ASCEND=ON USE_CUDA=OFF`,
-then select the owner-local compute backend before launching training:
+On 950DT, build TileLang v0.1.15 with `USE_ASCEND=ON USE_CUDA=OFF` to enable
+TileLang for owner-local optimizer arithmetic.
 
 | Setting | Behavior |
 |:---|:---|
-| `compute_backend="auto"` (default) | Use TileLang on 950DT when available; otherwise fall back to PyTorch. Other devices keep their existing backend. |
-| `compute_backend="tilelang"` | Require TileLang on 950DT; raise an actionable error if it is unavailable or unsupported. |
-| `compute_backend="torch"` | Always use the native PyTorch implementation. |
+| `compute_backend="auto"` (default) | On 950DT, use TileLang when available or warn once and fall back to PyTorch. Other devices use their existing dispatch. |
+| `compute_backend="tilelang"` | Require an Ascend 950DT with TileLang available. `Muon` validates the device and TileLang at construction. |
+| `compute_backend="torch"` | Use the PyTorch paths on Ascend. CUDA uses its existing dispatch. |
 
 ```python
 # One optimizer-level setting covers Muon, AdamW, NS, and optimizer clipping.
 optimizer = dmuon.Muon(model, compute_backend="auto")
-optimizer = dmuon.Muon(model, compute_backend="tilelang")  # no silent fallback
-optimizer = dmuon.Muon(model, compute_backend="torch")
 
-# Standalone APIs accept the same optional setting (default: "auto").
+# Standalone calls set their backend independently.
 dmuon.gram_newton_schulz(G, compute_backend="tilelang")
 dmuon.clip_grad_norm_buckets_(buckets, 1.0, compute_backend="torch")
 ```
 
-Explicit `kernel="cublas"` or `deterministic=True` is CUDA-only and raises on
-Ascend; CUDA keeps its existing Newton–Schulz behavior. See the
-[950DT optimizer benchmark](docs/guides/ascend-tilelang.md),
-[installation guide](docs/getting-started/installation.md#ascend-950dt-experimental),
-and [test instructions](tests/README.md) for details.
+Explicit `kernel="cublas"` and `deterministic=True` are CUDA options and
+raise for Gram Newton–Schulz on Ascend.
+[API reference](docs/reference/api.md#muon) ·
+[Installation guide](docs/getting-started/installation.md#ascend-950dt-experimental) ·
+[950DT optimizer benchmark](docs/guides/ascend-tilelang.md) ·
+[Test instructions](tests/README.md)
 
 ## 3-Line Integration
 

@@ -122,6 +122,15 @@ DMuon-managed sharded AdamW parameters selected via `param_policy` or the
 legacy `route_hint_fn`.
 Compatible with `torch.optim.lr_scheduler`.
 
+`compute_backend="auto"` selects TileLang for eligible owner-local Muon,
+AdamW, Newton–Schulz and clipping operations on Ascend 950DT when TileLang is
+available. If it is unavailable on a 950DT, auto selection warns once and
+uses PyTorch. Set `compute_backend="torch"` to select the PyTorch paths on
+Ascend explicitly. Existing CUDA dispatch also applies with `"auto"` or
+`"torch"`. `compute_backend="tilelang"` requires a supported Ascend 950DT and
+an available TileLang build. `Muon` validates that request during construction.
+[Ascend installation](../getting-started/installation.md#ascend-950dt-experimental)
+
 ::: dmuon.Muon
 
 ---
@@ -129,8 +138,10 @@ Compatible with `torch.optim.lr_scheduler`.
 ### NewtonSchulz
 
 Configurable NS backend object.  Pass to `Muon(ns_backend=...)` to select the
-algorithm variant, override coefficients, or enable deterministic mode.  See
-[Newton-Schulz Variants](newton-schulz.md) for a full comparison.
+algorithm variant, override coefficients, or enable CUDA deterministic mode.
+`kernel` selects the CUDA SYRK implementation. For a standalone call on a
+full matrix, `local(G, steps, *, compute_backend="auto")` accepts the same
+compute backend choices as `Muon`. [Newton-Schulz variants](newton-schulz.md)
 
 ::: dmuon.NewtonSchulz
 
@@ -138,8 +149,9 @@ algorithm variant, override coefficients, or enable deterministic mode.  See
 
 ### newton_schulz
 
-Standalone NS function (Gram-space by default).  Use directly for NS outside
-the optimizer loop.
+Standalone NS function that forwards to `gram_newton_schulz`. It accepts
+`compute_backend="auto"`, `"torch"`, or `"tilelang"` independently of any
+optimizer instance.
 
 ::: dmuon.newton_schulz
 
@@ -147,17 +159,29 @@ the optimizer loop.
 
 ### gram_newton_schulz
 
-TP-aware Gram NS with SYRK decomposition.  See
-[Tensor Parallelism](../guides/tp-support.md).
+Gram-space NS on a full matrix. For tensor-parallel parameters, the runtime
+gathers the full matrix before calling this function. `compute_backend`
+defaults to `"auto"` and `"tilelang"` requires an Ascend 950DT with TileLang
+available. `deterministic=True` selects the CUDA cuBLAS path and raises on an
+Ascend NPU. [Tensor parallelism](../guides/tp-support.md)
 
 ::: dmuon.gram_newton_schulz
 
 ---
 
+### direct_newton_schulz
+
+Classic direct-space NS on a full matrix. Import it from `dmuon.optim` and
+set `compute_backend` on the call when needed. The default is `"auto"`.
+
+::: dmuon.optim.direct_newton_schulz
+
+---
+
 ### get_ns_backend
 
-Inspect which NS kernel is active.  Returns a one-line summary string
-(e.g. `"Gram NS · kernel=cute_sm80 (SM80, DMuon internal)"`, `"Gram NS · kernel=quack (SM90, Tri Dao quack)"`, or `"Gram NS · kernel=cublas (SM70, universal fallback)"`).  See
+Summarize the automatic CUDA SYRK choice on the default device in one line
+(e.g. `"Gram NS · kernel=cute_sm80 (SM80, DMuon internal)"`, `"Gram NS · kernel=quack (SM90, Tri Dao quack)"`, or `"Gram NS · kernel=cublas (SM70, universal fallback)"`). See
 [Backend dispatch](newton-schulz.md#backend-dispatch).
 
 ::: dmuon.get_ns_backend
@@ -166,9 +190,11 @@ Inspect which NS kernel is active.  Returns a one-line summary string
 
 ### get_backend_status
 
-Full diagnostic dict of the NS kernel dispatch layer — `sm_version`,
-`auto_choice`, and per-backend availability flags.  Useful for
-programmatic checks and bug reports.
+Inspect automatic selection on the default compute device. `device_type`
+identifies the device and `compute_backend` reports `"torch"` or `"tilelang"`.
+`auto_choice`, `sm_version` and the availability flags describe CUDA SYRK
+dispatch. The result reflects automatic selection even when an optimizer was
+configured with an explicit override.
 
 ::: dmuon.get_backend_status
 
@@ -201,6 +227,24 @@ FSDP2's reduce-scatter within the block.  See
 [Gradient Accumulation](../guides/grad-accumulation.md).
 
 ::: dmuon.no_sync
+
+---
+
+### retain_unsharded_params
+
+Wrap the complete gradient accumulation window, including the final
+synchronized backward. The context retains dedicated compute weights between
+`no_sync` microbatches. The synchronized backward releases them as usual.
+Pass the complete model managed by `dedicate_params` with
+`reshard_after_forward=False` for every group. Each rank follows the same
+microbatch schedule. DDP and mixed FSDP2 models are unsupported.
+
+Call optimizer step, zero-grad, checkpoint save/load and update publication
+outside the context. Exit releases remaining weights, including prefetched
+groups, after incomplete windows and exceptions. Accumulated gradients remain
+in place. [Gradient accumulation](../guides/grad-accumulation.md)
+
+::: dmuon.retain_unsharded_params
 
 ---
 
@@ -263,7 +307,10 @@ Compatibility alias for `wait_all_replicate_broadcasts()`.
 Clip gradients for DMuon-owned parameters.  Pass a `dmuon.Muon` optimizer
 (`mode=None`) for legacy Muon-only clipping, or pass a wrapped `nn.Module`
 (or set `mode="global"` / `"per_algorithm"`) for multi-domain clipping across
-all uniquely-owned Muon, AdamW, and `sharded_adamw` gradients.
+all uniquely-owned Muon, AdamW, and `sharded_adamw` gradients. Optimizer calls
+use the optimizer's `compute_backend` when eligible. Call
+[`clip_model_grad_norm_`](#clip_model_grad_norm_) to set it explicitly for a
+standalone model call.
 
 ::: dmuon.clip_grad_norm_
 
@@ -273,7 +320,9 @@ all uniquely-owned Muon, AdamW, and `sharded_adamw` gradients.
 
 Multi-domain L2 gradient clipping entry point for a model wrapped with
 `dedicate_params()`.  Supports `mode="global"` and `mode="per_algorithm"` with
-an explicit `norm_reduce_group` (defaults to `WORLD`).  See
+an explicit `norm_reduce_group` (defaults to `WORLD`). The keyword-only
+`compute_backend` argument defaults to `"auto"` and is forwarded to
+[`clip_grad_norm_buckets_`](#clip_grad_norm_buckets_). See
 [Ownership Domains](../guides/ownership-domains.md#multi-domain-clipping).
 
 ::: dmuon.clip_model_grad_norm_
@@ -298,9 +347,11 @@ Return type for DMuon gradient clipping.
 
 ### clip_grad_norm_buckets_
 
-Clip independent gradient buckets with segment-local semantics, using the
-optional CUDA fast path when available and pure Python otherwise. See
-[Fast Gradient Clipping](../getting-started/installation.md) for the extension.
+Clip independent gradient buckets with per-bucket norms. With
+`compute_backend="auto"`, eligible Ascend 950DT inputs use TileLang when
+available. Select `"torch"` for reference arithmetic on Ascend or `"tilelang"`
+to require the supported device and runtime. CUDA retains its optional
+fast path. [Fast gradient clipping](../getting-started/installation.md)
 
 ::: dmuon.clip_grad_norm_buckets_
 
@@ -309,8 +360,9 @@ optional CUDA fast path when available and pure Python otherwise. See
 ### try_clip_optimizer_grad_norm_buckets_
 
 Segmented `regular` / `muon` / `adamw` clip entry point for Wall-X-style
-optimizers. Returns `None` when the CUDA extension is unavailable so callers
-can fall back without any gradient mutation.
+optimizers. It follows the optimizer's compute-backend setting and returns
+`None` before gradient mutation if the optimizer cannot provide an enabled
+fast path or prepare gradients for it.
 
 ::: dmuon.try_clip_optimizer_grad_norm_buckets_
 

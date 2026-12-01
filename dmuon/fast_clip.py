@@ -528,7 +528,7 @@ def clip_model_grad_norm_(
             ``mode="global"``.
         extra_muon_grads: Additional uniquely-owned Muon gradients.
         extra_adamw_grads: Additional uniquely-owned AdamW gradients.
-        chunk_size: Optional override for the CUDA fast-clip chunk size.
+        chunk_size: Optional work chunk size for accelerated bucket clipping.
         compute_backend: ``"auto"``, ``"torch"``, or ``"tilelang"``.
     """
 
