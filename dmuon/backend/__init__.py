@@ -55,17 +55,19 @@ def use_tilelang(device: torch.device, compute_backend: str = "auto") -> bool:
 
     Raises:
         ValueError: If the backend name is invalid or TileLang is requested on
-            unsupported Ascend hardware.
+            a device other than Ascend 950DT.
         RuntimeError: If TileLang is explicitly requested but not installed.
     """
     choice = normalize_compute_backend(compute_backend)
-    if device.type != "npu" or choice == "torch":
+    if choice == "torch":
         return False
-    index = device.index if device.index is not None else get_device_module("npu").current_device()
-    supported = _is_950dt(index)
-    if choice == "tilelang" and not supported:
-        raise ValueError("compute_backend='tilelang' requires an Ascend 950DT")
+    supported = False
+    if device.type == "npu":
+        index = device.index if device.index is not None else get_device_module("npu").current_device()
+        supported = _is_950dt(index)
     if not supported:
+        if choice == "tilelang":
+            raise ValueError("compute_backend='tilelang' requires an Ascend 950DT")
         return False
     available = _tilelang_available()
     if choice == "tilelang" and not available:

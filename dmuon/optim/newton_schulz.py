@@ -216,7 +216,7 @@ class NewtonSchulz:
                     "On Ascend, use kernel='auto' with compute_backend='torch' or 'tilelang'."
                 )
             args = (G, steps, 1e-7, self.coefficients, self.restart_iterations, self.deterministic)
-            if self._force_torch_compute:
+            if self._force_torch_compute and compute_backend != "tilelang":
                 return _torch_gram_newton_schulz(*args)
             return resolve_compute_backend(G.device, compute_backend).gram_newton_schulz(*args)
         return direct_newton_schulz(
@@ -400,7 +400,7 @@ def gram_newton_schulz(
             "deterministic=True is CUDA-only because it selects cuBLAS. "
             "On Ascend, use deterministic=False with compute_backend='torch' or 'tilelang'."
         )
-    if deterministic:
+    if deterministic and compute_backend != "tilelang":
         return _torch_gram_newton_schulz(
             G, steps, eps, coefficients, restart_iterations, deterministic
         )

@@ -396,9 +396,10 @@ def clip_grad_norm_buckets_(
     when the extension is unavailable) use the torch reference math.  The
     fast/slow choice is per tensor and purely local: it never changes the
     number or shape of collective operations, so this is safe to call from
-    every rank in lockstep. ``compute_backend`` defaults to ``"auto"``;
-    ``"torch"`` forces the reference arithmetic and ``"tilelang"`` requires
-    eligible Ascend TileLang inputs.
+    every rank in lockstep. On Ascend, ``compute_backend="torch"`` selects the
+    reference arithmetic. ``"tilelang"`` requires Ascend 950DT and a working
+    TileLang installation. Ineligible local gradients still use the reference
+    path, and CUDA retains its existing fast-clip dispatch.
     """
 
     if max_norm is not None and float(max_norm) < 0:
@@ -413,7 +414,7 @@ def clip_grad_norm_buckets_(
         from .backend.tilelang.segmented_clip import clip_grad_norm_buckets_tilelang
 
         return clip_grad_norm_buckets_tilelang(
-            buckets, max_norm, process_group=process_group, chunk_size=chunk_size
+            buckets, max_norm, device=resolved_device, process_group=process_group, chunk_size=chunk_size
         )
     ext = _load_fast_clip_extension() if resolved_device.type == "cuda" else None
     resolved_chunk_size = _resolve_chunk_size(chunk_size)

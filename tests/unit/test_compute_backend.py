@@ -1,3 +1,4 @@
+import sys
 from importlib import import_module
 from types import SimpleNamespace
 
@@ -26,6 +27,39 @@ def test_selector_defaults_to_tilelang_on_950dt_and_honors_torch_override(monkey
         backend.resolve_compute_backend(target, compute_backend="typo")
     for device in ("cpu", "cuda:0"):
         assert backend.resolve_compute_backend(torch.device(device)) is reference
+        with pytest.raises(ValueError, match="requires an Ascend 950DT"):
+            backend.resolve_compute_backend(torch.device(device), compute_backend="tilelang")
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_public_compute_apis_reject_explicit_tilelang_on_non_npu(device):
+    ns = import_module("dmuon.optim.newton_schulz")
+    clip = import_module("dmuon.fast_clip")
+    matrix = SimpleNamespace(device=torch.device(device))
+    selector = ns.NewtonSchulz(kernel="cublas")
+    calls = (
+        lambda: ns.direct_newton_schulz(matrix, compute_backend="tilelang"),
+        lambda: ns.newton_schulz(matrix, compute_backend="tilelang"),
+        lambda: ns.gram_newton_schulz(matrix, deterministic=True, compute_backend="tilelang"),
+        lambda: selector.local(matrix, 5, compute_backend="tilelang"),
+        lambda: clip.clip_grad_norm_buckets_((), None, device=device, compute_backend="tilelang"),
+    )
+    for call in calls:
+        with pytest.raises(ValueError, match="requires an Ascend 950DT"):
+            call()
+
+
+def test_tilelang_segmented_clip_keeps_explicit_device_for_empty_buckets(monkeypatch):
+    clip = import_module("dmuon.fast_clip")
+    target = SimpleNamespace(type="npu", index=1)
+    monkeypatch.setattr(clip, "torch", SimpleNamespace(device=lambda device: device))
+    monkeypatch.setattr(clip, "supports_tilelang_clip", lambda *args, **kwargs: True)
+    monkeypatch.setitem(
+        sys.modules,
+        "dmuon.backend.tilelang.segmented_clip",
+        SimpleNamespace(clip_grad_norm_buckets_tilelang=lambda *args, device, **kwargs: device),
+    )
+    assert clip.clip_grad_norm_buckets_((), None, device=target, compute_backend="tilelang") is target
 
 
 def test_public_newton_schulz_forwards_configuration(monkeypatch):

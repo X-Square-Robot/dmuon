@@ -233,7 +233,7 @@ def _get_plan(tensors, segments, flags, chunk, device, stream):
 
 
 @torch.no_grad()
-def clip_grad_norm_buckets_tilelang(buckets, max_norm, *, process_group=None, chunk_size=None):
+def clip_grad_norm_buckets_tilelang(buckets, max_norm, *, device, process_group=None, chunk_size=None):
     """Clip each bucket independently, preserving the NV collective protocol.
 
     The SUM collective has shape ``(len(buckets),)`` and is issued once if the
@@ -244,11 +244,9 @@ def clip_grad_norm_buckets_tilelang(buckets, max_norm, *, process_group=None, ch
         GradClipBucketStats,
         SegmentedGradClipResult,
         _resolve_chunk_size,
-        _resolve_device,
     )
 
     buckets = tuple(buckets)
-    device = _resolve_device(buckets)
     if device.type != "npu":
         raise ValueError("TileLang segmented clip requires NPU buckets")
     tensors, segments = [], []
