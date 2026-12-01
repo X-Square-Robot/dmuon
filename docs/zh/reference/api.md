@@ -115,6 +115,13 @@ data-parallel group 内部还有 Tensor Parallelism 的场景。
 FSDP2-managed 参数，也可以是通过 `param_policy` 或旧版 `route_hint_fn`
 选择的 DMuon-managed sharded AdamW 参数。兼容 `torch.optim.lr_scheduler`。
 
+`compute_backend="auto"` 是默认值。在昇腾 950DT 上，符合条件的本地归属 Muon、AdamW、
+Newton–Schulz 和梯度裁剪操作使用可用的 TileLang。若 TileLang 不可用，自动模式发出一次
+提示并回退到 PyTorch。`compute_backend="torch"` 在昇腾上显式选择 PyTorch 路径。
+CUDA 在 `"auto"` 或 `"torch"` 下沿用现有分发规则。`compute_backend="tilelang"`
+要求使用昇腾 950DT 且 TileLang 可用，`Muon` 构造时会校验这两项条件。
+[昇腾安装指南](../getting-started/installation.md)
+
 ::: dmuon.Muon
 
 ---
@@ -122,7 +129,9 @@ FSDP2-managed 参数，也可以是通过 `param_policy` 或旧版 `route_hint_f
 ### NewtonSchulz
 
 可配置的 NS 后端对象。传入 `Muon(ns_backend=...)` 以选择算法变体、覆盖系数
-或启用确定性模式。完整对比见 [Newton-Schulz 变体](newton-schulz.md)。
+或启用 CUDA 确定性模式。`kernel` 选择 CUDA SYRK 实现。在完整矩阵上独立调用
+`local(G, steps, *, compute_backend="auto")` 时，可以指定与 `Muon` 相同的计算后端。
+[Newton-Schulz 变体](newton-schulz.md)
 
 ::: dmuon.NewtonSchulz
 
@@ -130,8 +139,8 @@ FSDP2-managed 参数，也可以是通过 `param_policy` 或旧版 `route_hint_f
 
 ### newton_schulz
 
-独立 NS 函数，默认路由至 Gram 空间后端。在优化器循环外需要 NS 时直接使用，
-例如自定义训练循环或实验代码。
+独立 NS 函数，转发到 `gram_newton_schulz`。每次调用可通过 `compute_backend`
+指定 `"auto"`、`"torch"` 或 `"tilelang"`。
 
 ::: dmuon.newton_schulz
 
@@ -139,17 +148,27 @@ FSDP2-managed 参数，也可以是通过 `param_policy` 或旧版 `route_hint_f
 
 ### gram_newton_schulz
 
-具备 TP 感知的 Gram NS（带 SYRK 分解）。`Muon` 内部为 Tensor-Parallel
-参数调用此函数；此处暴露供构建自定义 TP 优化器的用户使用。
-见 [张量并行](../../guides/tp-support.md)。
+在完整矩阵上执行 Gram 空间 NS。张量并行参数由运行时先聚合完整矩阵，再调用此函数。
+`compute_backend` 默认为 `"auto"`。`"tilelang"` 要求使用昇腾 950DT 且 TileLang 可用。
+`deterministic=True` 选择 CUDA cuBLAS 路径，在昇腾 NPU 上会报错。
+[张量并行](../../guides/tp-support.md)
 
 ::: dmuon.gram_newton_schulz
 
 ---
 
+### direct_newton_schulz
+
+在完整矩阵上执行经典的直接空间 NS。从 `dmuon.optim` 导入。调用时可以指定
+`compute_backend`，默认值为 `"auto"`。
+
+::: dmuon.optim.direct_newton_schulz
+
+---
+
 ### get_ns_backend
 
-查询当前活跃的 NS 内核。返回形如
+查询默认设备自动选择的 CUDA SYRK 内核。返回形如
 `"Gram NS · kernel=cute_sm80 (SM80, DMuon internal)"`、
 `"Gram NS · kernel=quack (SM90, Tri Dao quack)"` 或
 `"Gram NS · kernel=cublas (SM70, universal fallback)"` 的单行摘要。详见
@@ -161,8 +180,9 @@ FSDP2-managed 参数，也可以是通过 `param_policy` 或旧版 `route_hint_f
 
 ### get_backend_status
 
-NS 内核分发层的完整诊断 dict —— `sm_version`、`auto_choice`，以及各
-后端的可用性标志。适合程序化检查和 bug report。
+检查默认计算设备的自动选择结果。`device_type` 表示设备类型，`compute_backend`
+报告 `"torch"` 或 `"tilelang"`。`auto_choice`、`sm_version` 和各可用性标志描述
+CUDA SYRK 分发。即使某个优化器实例显式指定了后端，此函数仍报告自动选择结果。
 
 ::: dmuon.get_backend_status
 
@@ -196,6 +216,21 @@ reduce-scatter；最后一个 micro-batch 在上下文外调用 backward 以触�
 合并 reduce。见 [梯度累积](../../guides/grad-accumulation.md)。
 
 ::: dmuon.no_sync
+
+---
+
+### retain_unsharded_params
+
+用此上下文包住整个梯度累积窗口，包括最后一次同步反向。专属参数的完整计算权重在
+`no_sync` 微批次之间继续驻留，并在同步反向时按原有规则释放。传入由 `dedicate_params`
+管理的完整模型，并为所有组设置 `reshard_after_forward=False`。各 rank 使用相同的
+微批次顺序。该上下文不支持 DDP 和混合 FSDP2 模型。
+
+优化器更新、清除梯度、保存或加载 checkpoint 以及发布权重都在窗口外执行。退出时会
+释放剩余权重，包括预取权重，在窗口提前结束或出现异常时也会清理。已累积的梯度会保留。
+[梯度累积](../guides/grad-accumulation.md)
+
+::: dmuon.retain_unsharded_params
 
 ---
 
@@ -258,7 +293,9 @@ event 在下一次前向传播开始时被消费。
 裁剪 DMuon 管理的梯度。传入 `dmuon.Muon` 优化器且 `mode=None` 时保持原有仅裁剪
 Muon 梯度的行为；传入经 `dedicate_params()` 包装的 `nn.Module`（或显式指定
 `mode="global"` / `"per_algorithm"`）时，跨所有域裁剪全部唯一持有的 Muon、
-AdamW 与 `sharded_adamw` 梯度。
+AdamW 与 `sharded_adamw` 梯度。传入优化器时，符合条件的操作使用优化器配置的
+`compute_backend`。直接传入模型时，可调用 [`clip_model_grad_norm_`](#clip_model_grad_norm_)
+来显式指定后端。
 
 ::: dmuon.clip_grad_norm_
 
@@ -268,6 +305,8 @@ AdamW 与 `sharded_adamw` 梯度。
 
 面向多并行域模型的 L2 梯度裁剪入口，支持 `mode="global"` 与
 `mode="per_algorithm"` 以及自定义 `norm_reduce_group`（默认 `WORLD`）。
+仅限关键字的 `compute_backend` 参数默认为 `"auto"`，并传递给
+[`clip_grad_norm_buckets_`](#clip_grad_norm_buckets_)。
 详见 [所有权域（多并行）](../guides/ownership-domains.md#multi-domain-clipping)。
 
 ::: dmuon.clip_model_grad_norm_
@@ -292,8 +331,10 @@ DMuon 梯度裁剪的返回类型。
 
 ### clip_grad_norm_buckets_
 
-以分段局部语义裁剪相互独立的梯度分段；可用时走可选的 CUDA 快速路径，否则回退纯
-Python。扩展的编译见[快速梯度裁剪](../getting-started/installation.md)。
+为每个梯度桶分别计算范数并裁剪。默认 `compute_backend="auto"` 时，在昇腾 950DT 上，
+符合条件的输入使用可用的 TileLang。选择 `"torch"` 可在昇腾上使用参考实现。选择
+`"tilelang"` 要求设备和运行时均受支持。CUDA 沿用其可选快速路径。
+[快速梯度裁剪](../getting-started/installation.md)
 
 ::: dmuon.clip_grad_norm_buckets_
 
@@ -301,8 +342,8 @@ Python。扩展的编译见[快速梯度裁剪](../getting-started/installation.
 
 ### try_clip_optimizer_grad_norm_buckets_
 
-面向 Wall-X 式优化器的 `regular` / `muon` / `adamw` 分段裁剪入口。CUDA 扩展不可用时
-返回 `None`，调用方可在不触碰梯度的情况下回退。
+面向 Wall-X 式优化器的 `regular` / `muon` / `adamw` 分段裁剪入口。遵循优化器的
+计算后端设置。快速路径不可用或优化器缺少梯度准备接口时，会在修改梯度前返回 `None`。
 
 ::: dmuon.try_clip_optimizer_grad_norm_buckets_
 

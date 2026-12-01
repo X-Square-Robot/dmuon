@@ -162,9 +162,12 @@ ns = dmuon.NewtonSchulz("gram", restart_iterations=[1, 3])
 
 ## Backend dispatch
 
-Newton-Schulz has two independent axes: the **algorithm** (Gram vs. direct)
-and the underlying **SYRK kernel** implementation.  DMuon dispatches both
-automatically and exposes each as an override knob.
+`NewtonSchulz` configures the algorithm (Gram or direct) and the CUDA SYRK
+kernel. The owner-local `compute_backend` setting on `Muon` or on standalone
+NS calls selects Ascend arithmetic. The default `"auto"` uses TileLang on
+eligible 950DT inputs when available. `"torch"` selects PyTorch on Ascend, and
+`"tilelang"` requires a supported 950DT with TileLang available.
+[Optimizer API](api.md#muon)
 
 ### Two-axis architecture
 
@@ -238,7 +241,7 @@ emits a warning and honours the explicit kernel.
 ```python
 import dmuon
 
-# Human-readable one-liner — good for startup logs
+# Automatic CUDA SYRK choice
 print(dmuon.get_ns_backend())
 # "Gram NS · kernel=cute_sm80 (SM80, DMuon internal)"
 # "Gram NS · kernel=quack (SM90, Tri Dao quack)"
@@ -249,6 +252,8 @@ print(dmuon.get_backend_status())
 # {
 #   "sm_version": 80,
 #   "auto_choice": "cute_sm80",
+#   "device_type": "cuda",
+#   "compute_backend": "torch",
 #   "quack_available": False,
 #   "cute_sm80_available": True,
 #   "cublas_always_available": True,
@@ -256,6 +261,9 @@ print(dmuon.get_backend_status())
 ```
 
 ### Forcing a specific kernel
+
+Use these settings for CUDA SYRK dispatch. Gram-space NS raises on Ascend
+if configured to force cuBLAS or CUDA deterministic mode.
 
 ```python
 # Force cuBLAS for bit-exact reproducibility across runs
@@ -290,8 +298,9 @@ ns = dmuon.NewtonSchulz(kernel="cute_sm80")
     to emergency-disable the quack path without uninstalling the
     package; `kernel="auto"` then falls back to `cublas`.
 
-    `get_backend_status()["auto_choice"]` always reports the kernel
-    that will actually run, so you can see ground truth at a glance.
+    `get_backend_status()["auto_choice"]` reports the concrete SYRK kernel
+    choice. Read `get_backend_status()["compute_backend"]` separately for the
+    owner-local `torch` versus `tilelang` arithmetic selection on Ascend.
 
 ---
 

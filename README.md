@@ -47,6 +47,7 @@ plug-and-play, with no changes to your model.
 
 | Date | Update |
 |:---|:---|
+| **2026.12.01** | **Ascend 950DT TileLang compute backend.** Optional upstream TileLang v0.1.15 kernels accelerate owner-local Muon, AdamW, Newton–Schulz, and gradient clipping on Ascend 950DT (`compute_backend="auto"\|"tilelang"\|"torch"`), plus opt-in `retain_unsharded_params` for gradient accumulation. [Benchmark](docs/guides/ascend-tilelang.md) · [Installation](docs/getting-started/installation.md#ascend-950dt-experimental) |
 | **2026.11.27** | **Native multi-parallelism via `OwnershipDomain`.** Combine DP, HSDP, CP, EP, PP, and TP in one `dedicate_params(domains=...)` call with built-in `grad_scale`, domain-local checkpointing (no WORLD collectives), and global/per-algorithm multi-domain gradient clipping. [Guide](https://x-square-robot.github.io/dmuon/guides/ownership-domains/) |
 | **2026.11.09** | **Matrix layouts for fused weights and MoE.** Configure QKV, per-head, and per-expert Muon updates without changing your model. Batched CUDA copies combine layout conversion and dtype casting. [Guide](https://x-square-robot.github.io/dmuon/guides/matrix-layouts/) · [Examples](examples/matrix_layouts.py) |
 | **2026.10.14** | **DMuon Ascend is available.** Experimental native Ascend 950DT support through the same public API. [Installation guide](docs/getting-started/installation.md#ascend-950dt-experimental) |
@@ -64,9 +65,10 @@ Optional CUDA kernels: `pip install -e ".[syrk]"` (SM80) or
 **Ascend NPU (experimental):** activate CANN, then run
 `DMUON_BUILD_FAST_CLIP=0 pip install -e . --no-build-isolation`. Import `torch_npu`
 and use an `"npu"` device mesh with the `hccl` backend and the same public API.
-CUDA-only SYRK, fast-clip kernels, and CUDA-graph Newton–Schulz are skipped on NPU.
-See the [installation guide](docs/getting-started/installation.md#ascend-950dt-experimental)
-and [test instructions](tests/README.md) for details.
+On 950DT, optionally build upstream TileLang v0.1.15 (`USE_ASCEND=ON USE_CUDA=OFF`)
+to accelerate owner-local optimizer kernels (`compute_backend="auto"|"tilelang"|"torch"`).
+See the [installation guide](docs/getting-started/installation.md#ascend-950dt-experimental),
+[950DT benchmark](docs/guides/ascend-tilelang.md), and [API reference](docs/reference/api.md#muon).
 
 ## 3-Line Integration
 

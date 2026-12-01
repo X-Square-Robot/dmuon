@@ -120,8 +120,27 @@ and public interfaces with CUDA across DDP, FSDP2, and HSDP.
 - **Empty shards:** initialize AdamW state and advance step counters while
   excluding zero-length shards from foreach kernel launches.
 
-On Ascend, DMuon uses the shared eager PyTorch Newton–Schulz path.
-CUDA-specific SYRK kernels, fast-clip extensions, and CUDA graph replay remain CUDA features.
+On Ascend 950DT, the default `compute_backend="auto"` selects TileLang if it
+can load. Build upstream TileLang v0.1.15 with `USE_ASCEND=ON` and
+`USE_CUDA=OFF` in the training environment. If the TileLang modules or shared
+libraries cannot load, `"auto"` logs one warning per process and uses Torch.
+Select `dmuon.Muon(..., compute_backend="torch")` to use Torch without this
+warning, or `compute_backend="tilelang"` to require a working TileLang backend
+when constructing the optimizer. Standalone Newton–Schulz and bucket-clipping
+APIs accept the same argument.
+
+With the CANN environment active, check the automatic selection on the
+default compute device:
+
+```bash
+python -c "import torch_npu, dmuon; print(dmuon.get_backend_status())"
+```
+
+Check for `device_type="npu"` and `compute_backend="tilelang"` in the result.
+The diagnostic reports the default selection. The first optimizer step can
+take longer because TileLang JIT-compiles kernels for new shapes when they
+are first used. See the [upstream build instructions](https://github.com/tile-ai/tilelang/blob/v0.1.15/tilelang/ascend/README.md)
+and the [950DT benchmark](../guides/ascend-tilelang.md).
 
 ### Installation
 

@@ -153,8 +153,10 @@ ns = dmuon.NewtonSchulz("gram", restart_iterations=[1, 3])
 
 ## 后端分发（Backend dispatch）
 
-Newton-Schulz 有两条正交选择轴：**算法**（Gram 或 direct）以及底层 **SYRK 内核**实现。
-DMuon 自动分发两者，也分别暴露为用户可显式覆盖的参数。
+`NewtonSchulz` 配置算法（Gram 或直接空间）和 CUDA SYRK 内核。`Muon` 与独立 NS 调用中的
+`compute_backend` 用于选择昇腾上的本地计算路径。默认 `"auto"` 在昇腾 950DT 上为符合
+条件的输入选择可用的 TileLang。`"torch"` 选择 PyTorch，`"tilelang"` 要求使用昇腾
+950DT 且 TileLang 可用。[优化器 API](api.md#muon)
 
 ### 双轴结构
 
@@ -226,7 +228,7 @@ deterministic=True                        ← 旧版别名，映射为 "cublas"
 ```python
 import dmuon
 
-# 人类可读的一行概要——适合启动日志
+# CUDA SYRK 的自动选择结果
 print(dmuon.get_ns_backend())
 # "Gram NS · kernel=cute_sm80 (SM80, DMuon internal)"
 # "Gram NS · kernel=quack (SM90, Tri Dao quack)"
@@ -237,6 +239,8 @@ print(dmuon.get_backend_status())
 # {
 #   "sm_version": 80,
 #   "auto_choice": "cute_sm80",
+#   "device_type": "cuda",
+#   "compute_backend": "torch",
 #   "quack_available": False,
 #   "cute_sm80_available": True,
 #   "cublas_always_available": True,
@@ -244,6 +248,9 @@ print(dmuon.get_backend_status())
 ```
 
 ### 强制指定内核
+
+以下选项用于 CUDA SYRK 分发。在昇腾设备上，如果要求 Gram 空间 NS 强制使用 cuBLAS
+或 CUDA 确定性模式，会报错。
 
 ```python
 # 强制 cuBLAS 以获得跨运行的 bit-exact 可复现性
@@ -273,8 +280,9 @@ ns = dmuon.NewtonSchulz(kernel="cute_sm80")
     可设为 `False` 紧急禁用 quack 路径（无需卸载包），届时 `kernel="auto"`
     会回退到 `cublas`。
 
-    `get_backend_status()["auto_choice"]` 永远反映真正会跑的 kernel，
-    一眼看清 ground truth。
+    `get_backend_status()["auto_choice"]` 报告 SYRK 内核的自动选择结果。
+    `get_backend_status()["compute_backend"]` 报告昇腾本地计算路径会自动选择
+    `"torch"` 还是 `"tilelang"`。
 
 ---
 
