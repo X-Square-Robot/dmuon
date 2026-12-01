@@ -105,8 +105,9 @@ class Muon(Optimizer):
         compute_backend: Owner-local arithmetic backend. ``"auto"`` (default)
             uses TileLang on eligible Ascend 950DT devices and the existing
             backend elsewhere. ``"torch"`` forces the reference arithmetic;
-            ``"tilelang"`` requires TileLang on Ascend 950DT. This setting
-            covers Muon, AdamW, NS, and optimizer gradient clipping.
+            ``"tilelang"`` validates TileLang availability on Ascend 950DT
+            during construction. This setting covers Muon, AdamW, NS, and
+            optimizer gradient clipping.
         replicate_async: If True (default), publish owner updates asynchronously
             and consume the events in the next forward. If False, drain the
             publish path inside ``step()`` for deterministic timing. When TP
@@ -176,6 +177,15 @@ class Muon(Optimizer):
         first_step_progress_log_limit: int = 8,
         compute_backend: str = "auto",
     ):
+        compute_backend = normalize_compute_backend(compute_backend)
+        comm_ctx = getattr(model, "_dedicated_comm_ctx", None)
+        if comm_ctx is None:
+            raise ValueError(
+                "Model has no _dedicated_comm_ctx. Call dmuon.dedicate_params() first."
+            )
+        if compute_backend == "tilelang":
+            resolve_compute_backend(comm_ctx.device, compute_backend)
+
         if isinstance(ns_backend, str):
             ns_backend = NewtonSchulz(backend=ns_backend)
         if not isinstance(ns_backend, NewtonSchulz):
@@ -187,7 +197,7 @@ class Muon(Optimizer):
         self._ns_steps = ns_steps
         self._ns = ns_backend
         self._nesterov = nesterov
-        self._compute_backend = normalize_compute_backend(compute_backend)
+        self._compute_backend = compute_backend
         self._grads_ready = False
         self._last_muon_grad_clip_stats: Optional[MuonGradClipStats] = None
         # Phase C: toggle between async (default, hides broadcast inside
@@ -210,18 +220,14 @@ class Muon(Optimizer):
         self._first_step_progress_log_limit = max(0, int(first_step_progress_log_limit))
         self._first_step_logged_shapes: set[tuple[object, ...]] = set()
 
-        # Discover all dedicated params, and the subset owned by this rank.
-        comm_ctx = getattr(model, "_dedicated_comm_ctx", None)
-        if comm_ctx is None:
-            raise ValueError(
-                "Model has no _dedicated_comm_ctx. Call dmuon.dedicate_params() first."
-            )
         self._comm_ctx = comm_ctx
         self._device_module = get_device_module(comm_ctx.device)
         self._comm_ctx.sharded_adamw_unshard_separate_stream_enabled = bool(
             sharded_adamw_unshard_separate_stream
         )
         self._comm_ctx.forward_prefetch_depth = max(0, int(forward_prefetch_depth))
+
+        # Discover all dedicated params, and the subset owned by this rank.
         self._all_dedicated_params = []
         self._dedicated_params = []
         seen_dps: set[int] = set()
