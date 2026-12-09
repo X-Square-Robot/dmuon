@@ -118,17 +118,20 @@ def _extension_config():
     ext_modules = []
     summary: list[str] = []
 
-    for legacy_key, name, source in (
-        ("FAST_CLIP", "_fast_clip_cuda", "fast_clip_kernel.cu"),
-        ("LAYOUT_COPY", "_layout_copy_cuda", "layout_copy_kernel.cu"),
+    for legacy_key, name, source, libs in (
+        ("FAST_CLIP", "_fast_clip_cuda", "fast_clip_kernel.cu", []),
+        ("LAYOUT_COPY", "_layout_copy_cuda", "layout_copy_kernel.cu", []),
+        (None, "_baddbmm_lt_cuda", "baddbmm_lt.cpp", ["cublasLt"]),
+        (None, "_muon_fused_cuda", "muon_fused_kernel.cu", []),
     ):
-        if os.environ.get(f"DMUON_BUILD_{legacy_key}", "1") == "0":
+        if legacy_key is not None and os.environ.get(f"DMUON_BUILD_{legacy_key}", "1") == "0":
             summary.append(f"{name}=skipped(DMUON_BUILD_{legacy_key}=0)")
             continue
         ext_modules.append(
             CUDAExtension(
                 name=f"dmuon.{name}",
                 sources=[f"dmuon/csrc/{source}"],
+                libraries=libs,
                 extra_compile_args={
                     "cxx": ["-O3"],
                     "nvcc": ["-O3"],

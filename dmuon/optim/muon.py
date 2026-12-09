@@ -1679,10 +1679,71 @@ class Muon(Optimizer):
                     self._apply_tp_distributed_gram_descriptor(desc)
 
         current_stream = self._device_module.current_stream()
+
+        # Opportunistic shape-bucketed Batched Gram NS for rank-local non-TP
+        # CUDA parameters. Unbatched params (B == 1, TP, CPU/NPU, direct, or
+        # large matrices where single-matrix SYRK wins) fall through unchanged.
+        batched_param_ids: set[int] = set()
+        if self._ns.backend == "gram":
+            from dmuon.optim.batched_ns import (
+                BatchedMuonExecutor,
+                batched_ns_enabled,
+                should_batch_bucket,
+            )
+
+            if batched_ns_enabled():
+                buckets: dict[tuple, list] = {}
+                for dp in dedicated_params:
+                    if dp._reduced_grad is None or id(dp) in tp_gram_param_ids:
+                        continue
+                    if dp.is_dtensor and dp.tp_group is not None:
+                        continue
+                    gt = dp._reduced_grad
+                    own = dp._owned_data
+                    if gt.device.type != "cuda" or own is None or gt.numel() == 0:
+                        continue
+                    m0 = int(gt.shape[0])
+                    n0 = int(gt.numel() // m0)
+                    st_dtype = _muon_state_dtype(dp, gt.dtype)
+                    key = (m0, n0, gt.dtype, st_dtype, own.dtype, gt.device)
+                    buckets.setdefault(key, []).append(dp)
+
+                has_syrk = self._ns.kernel.value in ("quack", "cute_sm80")
+                executor = getattr(self, "_batched_ns_executor", None)
+                for (m0, n0, g_dtype, st_dtype, own_dtype, dev), bucket in buckets.items():
+                    if not should_batch_bucket(m0, n0, len(bucket), has_specialized_syrk=has_syrk):
+                        continue
+                    if executor is None:
+                        executor = self._batched_ns_executor = BatchedMuonExecutor()
+                    for dp in bucket:
+                        dp._reduced_grad.record_stream(current_stream)
+                        batched_param_ids.add(id(dp))
+                    executor.step_bucket(
+                        bucket,
+                        opt_state=self.state,
+                        m0=m0,
+                        n0=n0,
+                        grad_dtype=g_dtype,
+                        state_dtype=st_dtype,
+                        owned_dtype=own_dtype,
+                        device=dev,
+                        lr=lr,
+                        mu=mu,
+                        wd=wd,
+                        nesterov=self._nesterov,
+                        coefficients=self._ns.coefficients,
+                        restart_iterations=self._ns.restart_iterations,
+                        deterministic=self._ns.deterministic,
+                        profile_start=self._profile_event_start,
+                        profile_end=self._profile_event_end,
+                    )
+                    self._profile_add("ns_matrix_count", len(bucket))
+                    self._profile_add("ns_input_numel", len(bucket) * m0 * n0)
+
         for dp in dedicated_params:
             if dp._reduced_grad is None:
                 continue
-            if id(dp) in tp_gram_param_ids:
+            if id(dp) in tp_gram_param_ids or id(dp) in batched_param_ids:
                 continue
 
             # TP path (All-to-All): only the TP owner runs NS on the
