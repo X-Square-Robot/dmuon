@@ -1412,6 +1412,9 @@ class Muon(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        pool_runtime = getattr(self._comm_ctx, "_dmuon_pool_runtime", None)
+        if pool_runtime is not None:
+            pool_runtime.maybe_activate()
         self._profile_begin_step()
         first_step_started_at = self._first_step_progress_begin()
         use_group_prepare_prefetch = self._replicate_async
@@ -1484,6 +1487,10 @@ class Muon(Optimizer):
             self._first_step_progress_end(first_step_started_at, failed=True)
             raise
         self._first_step_progress_end(first_step_started_at)
+        if pool_runtime is not None:
+            from dmuon._pool import notify_optimizer_step
+
+            notify_optimizer_step()
         return loss
 
     def _step_muon_and_dispatch_groups_async(self) -> None:
@@ -1935,6 +1942,10 @@ class Muon(Optimizer):
         self._assert_no_parameter_retention("Muon.zero_grad")
         self._grads_ready = False
         self._last_muon_grad_clip_stats = None
+        if getattr(self._comm_ctx, "_dmuon_pool_runtime", None) is not None:
+            from dmuon._pool import notify_zero_grad
+
+            notify_zero_grad()
         for p in self._fsdp_params:
             if set_to_none:
                 p.grad = None
@@ -1957,3 +1968,5 @@ class Muon(Optimizer):
             partials = getattr(state.group, "_partial_reduce_by_param", None)
             if partials:
                 partials.clear()
+            if getattr(state.group, "_pool", None) is not None:
+                state.group._pool_partial_pending = False

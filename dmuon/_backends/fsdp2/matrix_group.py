@@ -212,7 +212,7 @@ class MatrixParamGroup:
             with _storage_write(buffer):
                 free_storage(buffer)
 
-    def split_gradients(self):
+    def split_gradients(self, destinations=None):
         """Borrow contiguous slices or copy directly to final reduction inputs.
 
         Called on reduce_stream after its compute-stream dependency. Source
@@ -236,7 +236,11 @@ class MatrixParamGroup:
                 view = mapping.native_view(gradient)
                 can_borrow = view is not None and view.is_contiguous() and view.dtype == dtype
                 old = unit._layout_grad
-                if old is None and can_borrow:
+                destination = destinations.get(id(unit)) if destinations is not None else None
+                if old is None and destination is not None:
+                    unit._layout_grad = destination
+                    tasks.append(CopyTask(gradient, destination, mapping))
+                elif old is None and can_borrow:
                     unit._layout_grad = view.view(spec.shape).detach()
                 else:
                     if old is None:

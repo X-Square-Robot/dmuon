@@ -1,100 +1,141 @@
 # 安装
 
 !!! tip "TL;DR"
-    通过 `pip install -e .` 从源码安装。SYRK 加速需要
-    `pip install -e ".[syrk]"` 并配备 SM80+ GPU（A100/A800/H100）。
-    标准环境下两分钟内完成安装。
+    CUDA 环境下推荐使用 `pip install -e . --no-build-isolation` 从源码安装
+    （要求环境中已安装 `torch` 与 `setuptools`），一次编译全部可用原生 CUDA 扩展。
+    普通 `pip install -e .` 也可直接安装，运行时自动使用纯 PyTorch 回退路径。
+
+---
+
+## 按硬件快速选型
+
+| 目标平台 | 安装命令 | 包含的加速算子 |
+|---|---|---|
+| **CUDA SM80**（A100 / A800） | `pip install -e ".[syrk]" --no-build-isolation` | CuteDSL SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` |
+| **CUDA SM90+**（H100 / H200） | `pip install -e ".[quack]" --no-build-isolation` | Quack SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` + `_pool_steer`（PyTorch 2.9–2.10）+ `_comm_cuda`（检测到 NCCL ≥ 2.30.4 且含 `nccl_device.h` 时） |
+| **Ascend 950DT**（实验性） | `DMUON_BUILD_CUDA=0 pip install -e . --no-build-isolation` | 原生 NPU/HCCL + 可选上游 TileLang v0.1.15 |
+| **纯 Python / CPU / 开发测试** | `pip install -e .`（或 `pip install -e ".[dev]"`） | 纯 PyTorch 回退实现（零原生编译） |
+
+```bash
+git clone git@github.com:X-Square-Robot/dmuon.git
+cd dmuon
+```
 
 ---
 
 ## 环境要求
 
 | 要求 | 最低版本 | 说明 |
-|------|---------|------|
+|---|---|---|
 | Python | 3.10 | 内部使用了 `match` 语法 |
-| PyTorch | 2.6 | FSDP2 的 `fully_shard` API 在 2.6 稳定 |
-| CUDA | 11.8 / 12.1 / 12.4 | 三个版本均已测试 |
-| GPU SM | SM80+ | SYRK 内核所需（可选） |
-| NCCL | 随 PyTorch 附带 | 无需单独安装 |
-
-!!! note "SM80+ 与 SYRK"
-    CuteDSL SYRK 内核针对 SM80+（A100、A800、H100、H200）。
-    在旧版 GPU（SM70 / V100）上 DMuon 仍可正常运行——
-    Newton-Schulz 将自动回退到 `@torch.compile` 的纯 PyTorch 实现，
-    功能完全正确，优化器步时约慢 1.5 倍。
+| PyTorch | 2.6 | FSDP2 `fully_shard` 要求 ≥ 2.6；`_pool_steer` 适配 PyTorch 2.9–2.10 |
+| CUDA | 11.8 / 12.1 / 12.4 | `_comm_cuda`（SM90+）要求 CUDA ≥ 12.0 |
+| GPU SM | SM80+ | SYRK 需要 SM80+；对称池设备通信需要 SM90+ 且支持 NVSwitch/NVLS |
+| NCCL | 随 PyTorch 附带 | `_comm_cuda` 需要 NCCL ≥ 2.30.4 且包含 `nccl_device.h` |
 
 ---
 
-## 安装方式
+## 验证安装
 
-=== "从源码安装（推荐）"
+任意平台安装完成后，统一运行这一行命令检查全部计算后端与原生扩展状态（昇腾环境在前面加 `import torch_npu;`）：
 
-    ```bash
-    git clone https://github.com/X-Square-Robot/dmuon
-    cd dmuon
-    pip install -e .
-    ```
+```bash
+python -c "import dmuon, pprint; pprint.pprint(dmuon.get_backend_status())"
+```
 
-    以可编辑模式安装核心库。SYRK 内核扩展**未**编译；
-    Newton-Schulz 使用编译后的 PyTorch 后备实现。
+SM90 GPU 上所有原生扩展均正常加载时的预期输出：
 
-=== "pip 安装（即将上线）"
+```python
+{
+    "sm_version": 90,
+    "auto_choice": "quack",
+    "device_type": "cuda",
+    "compute_backend": "torch",
+    "quack_available": True,
+    "cute_sm80_available": True,
+    "cublas_always_available": True,
+    "fast_clip_cuda": True,
+    "layout_copy_cuda": True,
+    "pool_steer": True,
+    "comm_cuda": True,
+}
+```
 
-    ```bash
-    # 即将上线，暂未发布到 PyPI
-    pip install dmuon
-    ```
-
-    PyPI 发布计划在研究预览阶段结束后进行。
-    在此之前请从源码安装（见"从源码安装"标签页）。
-
-=== "开发模式（可编辑 + 测试依赖）"
-
-    ```bash
-    git clone https://github.com/X-Square-Robot/dmuon
-    cd dmuon
-    pip install -e ".[dev]"
-    ```
-
-    以可编辑模式安装库，并包含测试、打包和文档依赖。
-    运行单元测试确认一切正常：
-
-    ```bash
-    pytest tests/unit/ -v
-    ```
+`fast_clip_cuda`、`layout_copy_cuda`、`pool_steer`、`comm_cuda` 四个字段会实际尝试加载对应扩展，能够真实反映当前 PyTorch 与 NCCL 运行库 ABI 是否匹配。
 
 ---
 
-## 可选：SYRK 内核加速
+## 内置 CUDA 扩展
 
-SYRK 内核利用 Gram 矩阵的对称性，在 Newton-Schulz 上实现约 1.5 倍加速。
-需要 SM80+ 硬件和额外的构建依赖：
+`torch` **刻意未写入** `[build-system].requires`（否则 PEP 517 隔离构建会重新下载多 GB 的通用 PyTorch 并链接出 ABI 错配的扩展）。在已安装 `torch`、`setuptools` 和 CUDA 工具链（`CUDA_HOME` / `nvcc`）的环境中使用 `--no-build-isolation` 安装，会自动一次性编译全部兼容扩展：
+
+- **`dmuon._fast_clip_cuda`**：面向 `regular` / `muon` / `adamw` 的融合分段 L2 梯度裁剪。运行时开关：`DMUON_FAST_CLIP=0`（禁用）、`DMUON_FAST_CLIP_CHUNK_SIZE`（默认 `262144`）、`DMUON_FAST_CLIP_VERBOSE=1`（加载失败时直接抛错）。
+- **`dmuon._layout_copy_cuda`**：在 wrapping 边界合并参数布局转换与精度搬运。详见[矩阵布局](../guides/matrix-layouts.md#build-and-backends)。
+- **`dmuon._pool_steer`**：对称池梯度重定向所用的 CUDA 分配器封装（仅在 PyTorch 2.9–2.10 自动编译，其他版本会干净跳过，不阻断安装）。
+- **`dmuon._comm_cuda`**：对称池零拷贝设备端广播与规约算子（检测到 CUDA ≥ 12.0 且 NCCL ≥ 2.30.4 含 `nccl_device.h` 时自动编译）。
+
+### 编译开关
+
+| 变量 | 状态 | 说明 |
+|---|---|---|
+| `DMUON_BUILD_CUDA=0` | **推荐** | 一键跳过全部 C++/CUDA 原生扩展（适用于 Ascend、CPU 或纯 Python 安装）。 |
+| `DMUON_BUILD_FAST_CLIP=0` | *已弃用（计划移除）* | 单独跳过 `_fast_clip_cuda`，建议改用 `DMUON_BUILD_CUDA=0`。 |
+| `DMUON_BUILD_LAYOUT_COPY=0` | *已弃用（计划移除）* | 单独跳过 `_layout_copy_cuda`，建议改用 `DMUON_BUILD_CUDA=0`。 |
+| `DMUON_NCCL_ROOT` | *已弃用（计划移除）* | 显式指定 NCCL ≥ 2.30.4 SDK 路径（`=0` 跳过 `_comm_cuda`）；建议直接在 Python/CUDA 环境中安装兼容 NCCL 或改用 `DMUON_BUILD_CUDA=0`。 |
+
+普通 `pip install -e .`（隔离构建）会自动跳过原生扩展并在运行时使用等价的纯 PyTorch 实现。
+
+---
+
+## 可选：SYRK 内核加速（SM80+ / SM90+）
+
+SYRK 内核利用 Gram 矩阵对称性，在 Newton-Schulz 上实现约 1.5 倍加速：
+
+- **SM80 / SM87（A100、A800）**：
+  ```bash
+  pip install -e ".[syrk]" --no-build-isolation
+  ```
+  安装 `nvidia-cutlass-dsl >= 4.4.2`、`apache-tvm-ffi`、`torch-c-dlpack-ext`；首次运行 JIT 编译需 1–3 分钟，缓存于 `~/.cache/dmuon/`。
+- **SM90+（H100、H200）**：
+  ```bash
+  pip install -e ".[quack]" --no-build-isolation
+  ```
+  安装 `quack-kernels >= 0.3, < 0.4`。
+
+旧卡（SM70 / V100）或未安装 SYRK 时，自动回退到 `@torch.compile` 纯 PyTorch 实现。
+
+---
+
+## 可选：对称池与自有通信算子（SM90+）
+
+对称池通过确定性字节环（Byte Ring）复用参数与梯度显存，并使用设备端零拷贝算子（`pool_bcast` / `pool_reduce`）在注册窗口间直接通信。
+
+### 硬件与软件要求
+
+| 维度 | 必备条件 |
+|---|---|
+| **GPU 与 CUDA** | SM90 及以上（Hopper+），CUDA ≥ 12.0 |
+| **机内互联**（单机与多机均必需） | **NVSwitch / NVLink Multicast（NVLS / LSA Multimem）**，支持 `ncclMemAlloc` 对称多播窗口（无 NVLS 的纯 PCIe 机器不可用） |
+| **跨机互联**（多机必需） | **Rail-Aligned RDMA + GDAKI**（InfiniBand / RoCE 配合支持硬件 GPUDirect Async Kernel-Initiated 的网卡驱动与固件；不支持 PROXY 模式） |
+| **软件栈** | PyTorch **2.9–2.10**（`_pool_steer` 所需）+ **NCCL ≥ 2.30.4**（含 `include/nccl_device.h` 且运行期 `libnccl.so.2` 一致） |
+
+### 编译与运行库对齐
+
+`setup.py` 会自动依次探测当前 Python 环境的 `nvidia.nccl`、`CUDA_HOME`、`/usr/local/cuda` 和 `/usr`。若 PyTorch 自带的 `nvidia-nccl` 版本较旧且不含 `nccl_device.h`，请升级环境内的 `nvidia-nccl`（或安装时临时传已弃用的 `DMUON_NCCL_ROOT=/path/to/nccl`），并保证训练运行期加载**同一份** `libnccl.so.2`（如升级 wheel 或设置 `LD_PRELOAD=/path/to/nccl/lib/libnccl.so.2`）。
+
+通过 `dmuon.get_backend_status()` 确认 `pool_steer: True` 和 `comm_cuda: True` 后，在所有 rank 上开启：
 
 ```bash
-pip install -e ".[syrk]"
+# 安全模式（扩展或硬件不满足时打印告警并回退原生 NCCL）：
+DMUON_POOL=1 torchrun --nproc_per_node=8 train.py
+
+# 严格模式（不静默回退，扩展或硬件不满足时直接报错）：
+DMUON_POOL=strict torchrun --nproc_per_node=8 train.py
 ```
 
-将安装以下依赖：
+详细原理与对照开关见[对称池与自有通信指南](../guides/symmetric-pool.md)。
 
-- `nvidia-cutlass-dsl >= 4.4.2`
-- `apache-tvm-ffi`
-- `torch-c-dlpack-ext`
-
-首次使用时 JIT 编译通常需要 1–3 分钟，编译产物缓存在 `~/.cache/dmuon/`。
-
-## 批量布局搬运
-
-layout-copy CUDA 扩展在 wrapping 边界合并参数转换和布局还原。
-已安装 CUDA 版 PyTorch 和 CUDA toolkit 时，它会随其他可选 CUDA 扩展默认编译：
-
-```bash
-pip install -e . --no-build-isolation
-```
-
-正常使用无需设置编译或后端环境变量。只有明确不需要时，才设置
-`DMUON_BUILD_LAYOUT_COPY=0` 单独禁用；fast-clip 由自己的开关独立控制。
-CUDA 搬运扩展不可用时自动使用 Torch。高级调试选项见
-[矩阵布局](../guides/matrix-layouts.md#build-and-backends)。
+---
 
 ## Ascend 950DT（实验性支持）
 
@@ -102,7 +143,7 @@ CUDA 搬运扩展不可用时自动使用 Torch。高级调试选项见
 
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-DMUON_BUILD_FAST_CLIP=0 pip install -e . --no-build-isolation
+DMUON_BUILD_CUDA=0 pip install -e . --no-build-isolation
 ```
 
 使用 `import torch_npu`、`dist.init_process_group("hccl")` 和
@@ -129,9 +170,6 @@ python -c "import torch_npu, dmuon; print(dmuon.get_backend_status())"
 和 [950DT 实测](../guides/ascend-tilelang.md)。
 
 ### 原生 FSDP2 集成
-
-在通过 `torchrun` 启动的脚本中使用以下设置。提供自己的 `MyModel` 和
-dataloader，并在前向计算前将每个 batch 移动到本地 NPU。
 
 ```python
 import os
@@ -167,104 +205,29 @@ for batch in dataloader:
 
 ---
 
-## 可选：快速梯度裁剪（CUDA）
-
-DMuon 附带一个可选的 CUDA 内核，把**分段梯度裁剪**——即 `regular` / `muon` /
-`adamw` 三个梯度组各自的范数、裁剪系数与就地缩放——融合到一趟计算里。训练语义与
-纯 Python 路径完全一致：每个分段仍各自计算范数、各自使用独立的裁剪系数，只是把运算
-搬到了 GPU 上。
-
-`torch` **刻意不作为**构建依赖（若固定它，隔离构建会去下载多 GB 的通用 torch 并把
-内核链接到它上——有 ABI 错配风险）。因此要编译内核，需在**已装 torch** 的环境里、
-`PATH` 带上 CUDA 工具链、**关闭构建隔离**安装：
-
-```bash
-# 需要 nvcc / CUDA_HOME 可见，且环境里已装 torch
-pip install -e . --no-build-isolation
-```
-
-- 加了 `--no-build-isolation` 且有 `CUDA_HOME` 时，`dmuon._fast_clip_cuda` 会针对你
-  真实的 torch 编译并自动启用。
-- 普通 `pip install -e .`（隔离构建）的构建环境里没有 torch，`setup.py` 会跳过扩展，
-  运行时使用等价的纯 Python 裁剪。不会报错——只是把裁剪放到主机端计算。
-- 若扩展**编译出来但加载失败**（例如之后升级 torch/CUDA 破坏了 ABI），DMuon 会 warn
-  一次并回退到 Python。设 `DMUON_FAST_CLIP_VERBOSE=1` 可改为直接抛出底层错误。
-
-### 编译与运行时开关
-
-| 变量 | 作用 |
-|------|------|
-| `DMUON_BUILD_FAST_CLIP=0` | 安装时跳过编译该 CUDA 扩展。 |
-| `DMUON_FAST_CLIP=0` | 运行时禁用快速路径（改用纯 Python）。 |
-| `DMUON_FAST_CLIP_CHUNK_SIZE` | 内核的单张量分块大小（默认 `262144`）。 |
-| `DMUON_FAST_CLIP_VERBOSE=1` | 直接抛出导入错误而非静默回退——用于本应编译成功却没生效时排查。 |
-
-运行时路径对于不满足内核契约的输入（非连续、稀疏、不支持的 dtype）或检测到非有限的
-分段范数时，也会自动回退到 Python，因此扩展缺失或过时都不会改变结果。
-
-!!! note "编译需要的是编译器，而非特定 GPU"
-    编译裁剪内核只需要主机端的 CUDA 编译器（`nvcc`），并不要求 SM80+ GPU——这些
-    内核与架构无关。将 CUDA 工具包与你的 PyTorch CUDA 版本对齐即可（11.8 / 12.1 / 12.4）。
-
----
-
-## 验证安装
-
-```python title="verify_install.py"
-import dmuon
-import torch
-
-print(f"DMuon 版本   : {dmuon.__version__}")
-print(f"PyTorch 版本 : {torch.__version__}")
-print(f"CUDA 可用    : {torch.cuda.is_available()}")
-print(f"NS 后端      : {dmuon.get_ns_backend()}")
-```
-
-已安装 SYRK 且配备 SM80+ GPU 时的预期输出：
-
-```
-DMuon 版本   : 0.2.0
-PyTorch 版本 : 2.6.0
-CUDA 可用    : True
-NS 后端      : Gram NS · kernel=cute_sm80 (SM80, DMuon internal)
-```
-
-未安装 SYRK 或 GPU 较旧时的预期输出：
-
-```
-DMuon 版本   : 0.2.0
-PyTorch 版本 : 2.6.0
-CUDA 可用    : True
-NS 后端      : Gram NS · kernel=cublas (SM80, universal fallback)
-```
-
----
-
 ## 常见问题排查
 
+**使用 `--no-build-isolation` 时报 `No module named 'setuptools'`**
+: 请先在当前环境安装构建依赖（`pip install "setuptools>=77" wheel`），或直接使用
+  `pip install -e .` 安装纯 Python 回退版。
+
 **`ImportError: cannot import name 'fully_shard' from torch.distributed.fsdp`**
-: PyTorch 版本低于 2.6。FSDP2 的 `fully_shard` API 在 2.6 才稳定。
-  执行 `pip install --upgrade torch`，确认 `torch.__version__` 不低于 `2.6.0`。
+: PyTorch 版本低于 2.6，请升级到 `2.6.0` 及以上。
 
-**`RuntimeError: NCCL error: unhandled system error`**
-: 通常是进程组初始化问题。确认已设置 `MASTER_ADDR` 和 `MASTER_PORT`，
-  且 `dist.init_process_group` 在 `dmuon.dedicate_params` 之前调用。
-  详见[故障排查](../troubleshooting.md)。
+**SM90+ 上 `get_backend_status()` 显示 `comm_cuda: False`**
+: 可能是编译时未找到含 `nccl_device.h` 的 NCCL ≥ 2.30.4 SDK，或运行期 PyTorch
+  提前加载了旧版 `libnccl.so.2`。请对齐编译与运行期 NCCL 版本后用
+  `--no-build-isolation` 重装。
 
-**安装 SYRK 时 `cutlass-dsl` 构建失败**
-: 确认使用了 `[syrk]` 额外依赖：`pip install -e ".[syrk]"`。
-  若构建仍失败，编译后备方案会自动启用——
-  Newton-Schulz 仍可正确运行，只是稍慢。
-
-**快速裁剪内核未生效（裁剪统计里 `fastpath=False`）**
-: `dmuon._fast_clip_cuda` 扩展没有被编译（安装时无 `CUDA_HOME`），或被
-  `DMUON_FAST_CLIP=0` 禁用了。请在 `PATH` 中带上 CUDA 工具链重新安装，或设置
-  `DMUON_FAST_CLIP_VERBOSE=1` 查看导入错误。其间梯度裁剪仍通过 Python 路径正确执行。
+**`fast_clip_cuda: False` 或裁剪统计里 `fastpath=False`**
+: 确认 `CUDA_HOME` / `nvcc` 可见后使用 `pip install -e . --no-build-isolation` 重装，
+  或设置 `DMUON_FAST_CLIP_VERBOSE=1` 暴露加载错误。
 
 ---
 
-## 另请参见
+## 延伸阅读
 
-- [快速开始](quickstart.md) — 运行第一次分布式训练
-- [核心概念](concepts.md) — 训练前了解专属所有权
-- [故障排查](../troubleshooting.md) — 运行时错误与常见问题
+- [快速开始](quickstart.md) — 运行第一个分布式训练
+- [核心概念](concepts.md) — 理解专属参数所有权
+- [对称池与自有通信](../guides/symmetric-pool.md) — SM90+ 零拷贝通信算子
+- [故障排查](../troubleshooting.md) — 常见运行错误排查

@@ -7,6 +7,7 @@ synchronization instead of CPU-blocking work.wait().
 
 from collections import defaultdict
 from contextlib import contextmanager, ExitStack
+import os
 from typing import NamedTuple, Optional
 
 import torch
@@ -544,6 +545,13 @@ class DedicatedParamGroup:
                 # Start in resharded state (storage freed)
                 free_storage(packed)
 
+        self._pool = None
+        self._pool_partial_pending = False
+        if self.device.type == "cuda" and os.environ.get("DMUON_POOL", "0") == "1":
+            from dmuon._pool import maybe_attach
+
+            self._pool = maybe_attach(self)
+
     # ---- unshard (broadcast) — dispatch phase ----
 
     @dynamo_disable
@@ -788,15 +796,18 @@ class DedicatedParamGroup:
             # immediately on broadcast_stream. Wrapped in no_grad +
             # preserve_version_counter so autograd doesn't see the resize /
             # copy_ as an inplace modification of tensors in the compute graph.
+            pool = getattr(self, "_pool", None)
+            pool_leased = pool is not None and pool.lease_params(broadcast_stream)
             for owner_coord, packed_buf in self._packed_buf_by_owner.items():
                 with (
                     torch.no_grad(),
                     torch.autograd._unsafe_preserve_version_counter(packed_buf),
                 ):
-                    alloc_storage(packed_buf)
+                    if not pool_leased:
+                        alloc_storage(packed_buf)
 
             # One batch includes ordinary parameters and logical matrices.
-            if matrices is not None:
+            if matrices is not None and not pool_leased:
                 matrices.allocate()
             tasks = []
             for owner, destinations in self._copy_in_dsts_by_owner.items():
@@ -817,10 +828,11 @@ class DedicatedParamGroup:
                     for buffer in matrices.packed_buffers.values():
                         stack.enter_context(torch.autograd._unsafe_preserve_version_counter(buffer))
                 self._copy_executor.run(tasks, validate=False)
-            if matrices is not None:
+            pool_broadcast = pool is not None and pool.dispatch_broadcast()
+            if matrices is not None and not pool_broadcast:
                 matrices.broadcast(dp_group, self._global_owner_ranks, self.device)
 
-            if self._packed_buf_by_owner:
+            if self._packed_buf_by_owner and not pool_broadcast:
                 owner_start = None
                 owner_end = None
                 if self.comm_ctx.record_forward_profile:
@@ -1027,6 +1039,9 @@ class DedicatedParamGroup:
                     sharded.wait_stream(compute)
         for p in self.params:
             p.reshard()
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            pool.release_params(self._device_module.current_stream())
         if getattr(self, "_matrix_params", None) is not None:
             self._matrix_params.release()
         from dmuon._core.internal_utils import free_storage
@@ -1152,7 +1167,12 @@ class DedicatedParamGroup:
         with _profile_range(f"dmuon.stage1_shard_reduce.{group_name}"):
             with self._device_module.stream(reduce_stream):
                 if getattr(self, "_matrix_params", None) is not None:
-                    self._matrix_params.split_gradients()
+                    pool = getattr(self, "_pool", None)
+                    destinations = pool.gradient_destinations() if pool is not None else None
+                    if destinations is None:
+                        self._matrix_params.split_gradients()
+                    else:
+                        self._matrix_params.split_gradients(destinations)
                 normal_work = [
                     p
                     for p in self.params
@@ -1160,12 +1180,29 @@ class DedicatedParamGroup:
                     and p._is_unsharded
                     and (_raw_grad(p) is not None or p._accumulated_grad is not None)
                 ]
-                if normal_work:
+                pool = getattr(self, "_pool", None)
+                prepared = None
+                pool_handled = False
+                if (
+                    pool is not None
+                    and normal_work
+                    and self.replicate_grads_enabled
+                    and not getattr(self, "_pool_partial_pending", False)
+                ):
+                    prepared = {
+                        id(p): _get_grad_for_reduce(p, merge_accumulated=True).contiguous()
+                        for p in normal_work
+                    }
+                    pool_handled = pool.dispatch_reduce(normal_work, prepared)
+                if normal_work and not pool_handled:
                     with dist._coalescing_manager(group=dp_group, device=self.device):
                         for p in normal_work:
                             if p._accumulated_grad is not None:
                                 p._accumulated_grad.record_stream(reduce_stream)
-                            grad = _get_grad_for_reduce(p, merge_accumulated=True)
+                            grad = (
+                                prepared[id(p)] if prepared is not None
+                                else _get_grad_for_reduce(p, merge_accumulated=True)
+                            )
                             grad = grad.contiguous()
                             grad.record_stream(reduce_stream)
                             dist.reduce(
@@ -1266,6 +1303,14 @@ class DedicatedParamGroup:
             self._post_reduce_event = reduce_stream.record_event()
         else:
             self._post_reduce_event = stage1_event
+
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            # This history is the same on every rank. The partial tensor dict
+            # is populated only on Stage-1 destinations and cannot select a
+            # different transport independently on each rank.
+            self._pool_partial_pending = bool(replicate_gated)
+            pool.reduce_dispatched(self._post_reduce_event)
 
     def _launch_stage2_replicate_reduce(
         self,
@@ -1377,6 +1422,9 @@ class DedicatedParamGroup:
         def _wait_and_compact() -> None:
             target_stream.wait_event(self._stage1_reduce_event)
             self._compact_pending_reduce_after_stage1()
+            pool = getattr(self, "_pool", None)
+            if pool is not None:
+                pool.on_drain()
 
         if stream is None:
             _wait_and_compact()
@@ -1465,6 +1513,9 @@ class DedicatedParamGroup:
         if replicate_state is not None:
             self._muon_grad_ready_refs.append(replicate_state.replicate_input)
         self._pending_reduce = []
+        pool = getattr(self, "_pool", None)
+        if pool is not None:
+            pool.on_drain()
         self._muon_grad_ready_event = target_stream.record_event()
         return self._muon_grad_ready_event
 

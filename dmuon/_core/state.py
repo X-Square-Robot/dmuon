@@ -92,6 +92,9 @@ class _DedicatedPreBackward(torch.autograd.Function):
         # Unshard: dispatch (no-op if already prefetched) + wait
         group.unshard()
         group.wait_for_unshard()
+        pool = getattr(group, "_pool", None)
+        if pool is not None:
+            pool.pre_backward()
         # Prefetch next layer's unshard (dispatch only, no wait)
         group._backward_prefetch()
         return (None,) + grads
@@ -164,6 +167,12 @@ class DedicatedState:
         """
         if getattr(self.comm_ctx, "_parameter_retention_cleanup_error", None) is not None:
             self.comm_ctx.assert_no_parameter_retention("model forward")
+        runtime = getattr(self.comm_ctx, "_dmuon_pool_runtime", None)
+        if runtime is not None and not _is_backward_pass():
+            runtime.on_forward_hook()
+        pool = getattr(self.group, "_pool", None)
+        if pool is not None:
+            pool.mark_layer()
         if (
             not _is_backward_pass()
             and self.comm_ctx.all_states
@@ -190,6 +199,8 @@ class DedicatedState:
             if not next_groups and self._next_group is not None:
                 next_groups = [self._next_group]
             depth = max(0, int(getattr(self.comm_ctx, "forward_prefetch_depth", 1)))
+            if runtime is not None and runtime.active_fwd_depth is not None:
+                depth = min(depth, runtime.active_fwd_depth)
             for prefetch_idx, group in enumerate(next_groups[:depth]):
                 group.unshard(  # no-op if already unsharded
                     prefetch=True,
@@ -206,7 +217,9 @@ class DedicatedState:
     @dynamo_disable
     def _post_forward(self, module: nn.Module, input, output):
         """Reshard params (if enabled), record forward order, register pre-backward."""
-        if self.reshard_after_forward:
+        if self.reshard_after_forward and not (
+            getattr(self.group, "_pool", None) is not None and _is_backward_pass()
+        ):
             self.group.reshard()
 
         # Record post-forward order for backward prefetch (skip during AC recompute)
@@ -389,6 +402,9 @@ def _root_post_backward_final_callback(comm_ctx: DedicatedCommContext) -> None:
             for state in comm_ctx.all_states:
                 state.group.wait_for_reduce()
         comm_ctx.last_reduced_group = None
+        runtime = getattr(comm_ctx, "_dmuon_pool_runtime", None)
+        if runtime is not None:
+            runtime.end_backward()
     finally:
         comm_ctx._in_root_post_backward = False
         comm_ctx.post_backward_final_callback_queued = False

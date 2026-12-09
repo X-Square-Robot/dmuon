@@ -1,0 +1,457 @@
+"""Byte-ring sizing, stream dependencies, and pool lifecycle without requiring CUDA."""
+from collections import Counter
+from types import SimpleNamespace
+import random
+
+import pytest
+import torch
+
+from dmuon import MatrixLayout
+from dmuon._pool import plan
+from dmuon._pool.runtime import ACTIVE, DISABLED, READY, PoolGroup, PoolRuntime
+
+
+class Stream:
+    def __init__(self):
+        self.waits = []
+
+    def wait_event(self, event):
+        self.waits.append(event)
+
+
+def test_release_dependency_reaches_every_overlapping_successor():
+    # A and C may run concurrently on different streams. Waiting A on B's
+    # release event must keep the uncovered sub-interval [512, 1024) for C.
+    ring = plan.ByteRing(base=0, cap=1024)
+    prior = object()
+    lid_b, lo_b, hi_b = ring.acquire(1024, Stream())
+    assert (lo_b, hi_b) == (0, 1024)
+    ring.release(lid_b, prior)
+    a, c = Stream(), Stream()
+    res_a = ring.acquire(512, a)
+    res_c = ring.acquire(512, c)
+    assert res_a is not None and res_c is not None
+    assert (res_a[1], res_a[2]) == (0, 512)
+    assert (res_c[1], res_c[2]) == (512, 1024)
+    assert a.waits == c.waits == [prior]
+    # Both halves are currently held, so a third acquire conflicts cleanly.
+    assert ring.acquire(512, Stream()) is None
+
+
+def test_ring_capacity_and_layout_cases():
+    # Homogeneous: exact K * s with zero tail waste
+    assert plan.ring_capacity([4096, 4096, 4096, 4096], active_window=2) == 8192
+    assert plan.ring_capacity([4096, 4096, 4096, 4096], active_window=3) == 12288
+    assert plan.ring_capacity([4096, 4096, 4096], active_window=2, extra_delay=1) == 12288
+
+    # K = 1: single live block at a time never wraps onto a live block
+    assert plan.ring_capacity([512, 2048, 1024], active_window=1) == 2048
+
+    # Heterogeneous K >= 2: top_k_sum + s_max
+    assert plan.ring_capacity([4096, 8192, 4096, 8192], active_window=2) == (8192 + 8192) + 8192
+    assert plan.ring_capacity([1024, 2048, 512], active_window=2, extra_delay=1) == (2048 + 1024) + 2 * 2048
+
+    # Mixed ZeRO-2 (persistent) + ZeRO-3 (ring): persistent prefix never wrapped over
+    static_offs, ring_base, ring_cap, total = plan.ring_layout(
+        [1024, 2048, 2048, 512], [True, False, False, True], active_window=2
+    )
+    assert static_offs == {0: 0, 3: 1024}
+    assert ring_base == 1536
+    assert ring_cap == 4096
+    assert total == 5632
+
+
+@pytest.mark.parametrize('active_window', [1, 2, 3, 4])
+@pytest.mark.parametrize('delay', [0, 1])
+def test_byte_ring_never_collides_and_is_release_order_invariant(active_window, delay):
+    """Randomized stress test across heterogeneous layers, forward/backward/eval
+    loops, and rank-divergent host release order."""
+    for seed in range(25):
+        rng = random.Random(seed)
+        sizes = [plan.align(rng.randint(512, 8192)) for _ in range(12)]
+        cap = plan.ring_capacity(sizes, active_window, extra_delay=delay)
+        ring_r0 = plan.ByteRing(base=0, cap=cap)
+        ring_r1 = plan.ByteRing(base=0, cap=cap)
+        live_r0: list[tuple[int, int, int]] = []
+        live_r1: list[tuple[int, int, int]] = []
+
+        # Run 120 acquisitions (mixing forward, backward, consecutive evals).
+        # Both ranks release every lease within `active_window` acquisitions
+        # (bounded FIFO age), while differing in host release timing (rank 0
+        # releases eagerly; rank 1 releases lazily and may release a newer lease
+        # early while still retiring the oldest lease once age hits active_window).
+        for step in range(120):
+            sz = sizes[step % len(sizes)]
+            while live_r0 and (len(live_r0) >= active_window or step - live_r0[0][0] >= active_window):
+                _birth, (lid, lo, hi) = live_r0.pop(0)
+                ring_r0.release(lid, ('ev0', step, lid))
+            if live_r0 and rng.random() < 0.35:
+                _birth, (lid, lo, hi) = live_r0.pop(0)
+                ring_r0.release(lid, ('ev0_early', step, lid))
+
+            while live_r1 and (len(live_r1) >= active_window or step - live_r1[0][0] >= active_window):
+                _birth, (lid, lo, hi) = live_r1.pop(0)
+                ring_r1.release(lid, ('ev1', step, lid))
+            if len(live_r1) >= 2 and rng.random() < 0.25:
+                _birth, (lid, lo, hi) = live_r1.pop(1)
+                ring_r1.release(lid, ('ev1_adj', step, lid))
+
+            res0 = ring_r0.acquire(sz, Stream())
+            res1 = ring_r1.acquire(sz, Stream())
+            assert res0 is not None, f"ring_r0 conflicted (cap={cap}, sz={sz}, live={live_r0})"
+            assert res1 is not None, f"ring_r1 conflicted (cap={cap}, sz={sz}, live={live_r1})"
+            # Offsets MUST be identical across ranks regardless of release order!
+            assert (res0[1], res0[2]) == (res1[1], res1[2])
+            assert res0[1] % plan.ALIGN == 0 and res0[2] <= cap
+            live_r0.append((step, res0))
+            live_r1.append((step, res1))
+
+
+def test_consecutive_forward_only_passes_never_exhaust_parameter_ring():
+    """Consecutive forward-only passes (eval loops with no backward in between)
+    must roll cleanly without out-of-plan errors."""
+    sizes = [1024, 2048, 1024, 4096]
+    cap = plan.ring_capacity(sizes, active_window=2)
+    ring = plan.ByteRing(base=0, cap=cap)
+    for _eval_pass in range(20):
+        # Forward with prefetch_depth=1 (at most 2 live)
+        held = []
+        for i, sz in enumerate(sizes):
+            if i == 0:
+                held.append(ring.acquire(sz, Stream()))
+            if i + 1 < len(sizes):
+                held.append(ring.acquire(sizes[i + 1], Stream()))
+            assert all(h is not None for h in held)
+            lid, _, _ = held.pop(0)
+            ring.release(lid, object())
+        assert not held
+
+
+def test_gradient_evacuation_waits_for_the_previous_reader_and_sets_group_base(monkeypatch):
+    event, stream = object(), Stream()
+    ring = plan.ByteRing(base=0, cap=1024)
+    prev_lid, _, _ = ring.acquire(512, Stream())
+    ring.release(prev_lid, event)
+    ring.ptr = 0  # next acquire lands on [0, 512)
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: stream)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+
+    seen_bases = []
+
+    def range_free(lo, hi):
+        assert event in stream.waits
+        assert (lo, hi) == (4096, 4096 + 512)
+        return True
+
+    pg = PoolGroup.__new__(PoolGroup)
+    pg.group = SimpleNamespace(reduce_grads_enabled=True, replicate_grads_enabled=True,
+                               _partial_reduce_by_param={})
+    pg.rt = SimpleNamespace(
+        state=ACTIVE, trace_forward_end=lambda: None,
+        ptr_g=4096, g_static={}, g_ring=ring, range_free=range_free, stats=Counter(),
+        ext=SimpleNamespace(
+            set_group_base=lambda gidx, ptr: seen_bases.append((gidx, ptr)),
+            arm=lambda *_: None,
+        ),
+    )
+    pg.gidx, pg.g_bytes, pg.g_used, pg.g_lease, pg.params = 3, 512, False, None, []
+    pg.pre_backward()
+    assert pg.g_lease is not None
+    assert pg.g_start == 0
+    assert seen_bases == [(3, 4096)]
+
+
+@pytest.mark.parametrize('local_partials', [{}, {123: object()}])
+def test_gated_transport_does_not_depend_on_local_owner_partials(local_partials):
+    ring = plan.ByteRing(base=0, cap=1024)
+    pg = PoolGroup.__new__(PoolGroup)
+    pg.group = SimpleNamespace(reduce_grads_enabled=True, replicate_grads_enabled=True,
+                               _partial_reduce_by_param=local_partials, _pool_partial_pending=True)
+    pg.rt = SimpleNamespace(state=ACTIVE, trace_forward_end=lambda: None, g_static={}, g_ring=ring)
+    pg.gidx, pg.g_bytes, pg.g_used, pg.g_lease = 0, 512, False, None
+    pg.pre_backward()
+    assert pg.g_lease is None
+    assert ring.ptr == 0  # gated group did not advance g_ring.ptr
+
+
+@pytest.mark.parametrize('api_version', [None, 0, 1, 2])
+def test_allocator_extension_api_is_checked_before_use(monkeypatch, api_version):
+    from dmuon._pool import ext
+    module = SimpleNamespace(api_version=api_version)
+    monkeypatch.setattr(ext, 'import_module', lambda _name: module)
+    ext.load.cache_clear()
+    try:
+        if api_version == 2:
+            assert ext.load() is module
+        else:
+            with pytest.raises(RuntimeError, match='rebuild DMuon'):
+                ext.load()
+    finally:
+        ext.load.cache_clear()
+
+
+def test_registration_uses_cpu_agreements_and_matching_subgroup(monkeypatch):
+    from dmuon import _comm
+
+    native, control = object(), object()
+    used = []
+    raw = SimpleNamespace(set_agree=lambda fn: used.append(('agree', fn)),
+                          create_pool_reduce=lambda *_: object(),
+                          create_pool_bcast=lambda *_: object())
+    monkeypatch.setattr(_comm, 'load', lambda: SimpleNamespace(get_unique_id=lambda: b'id',
+                                                             Ctx=lambda *_: raw))
+    monkeypatch.setattr(torch.distributed, 'get_rank', lambda _g: 0)
+    monkeypatch.setattr(torch.distributed, 'get_world_size', lambda _g: 2)
+    monkeypatch.setattr(torch.distributed, 'get_global_rank', lambda _g, _r: 2)
+    monkeypatch.setattr(torch.distributed, 'get_process_group_ranks', lambda _g: [2, 3])
+
+    def new_group(**kwargs):
+        assert kwargs == {'ranks': [2, 3], 'backend': 'gloo', 'use_local_synchronization': True}
+        return control
+
+    monkeypatch.setattr(torch.distributed, 'new_group', new_group)
+    monkeypatch.setattr(torch.distributed, 'broadcast_object_list',
+                        lambda obj, **kw: used.append(('id', kw)))
+
+    def all_reduce(flag, **kw):
+        assert flag.device.type == 'cpu'
+        assert kw['group'] is control
+        used.append(('flag', flag.item()))
+
+    monkeypatch.setattr(torch.distributed, 'all_reduce', all_reduce)
+    monkeypatch.setattr(torch.distributed, 'barrier', lambda **kw: used.append(('barrier', kw)))
+    context = _comm.create_context(native)
+    callback = next(x[1] for x in used if x[0] == 'agree')
+    assert callback(True)
+    assert not callback(False)
+    context.create_pool_reduce(SimpleNamespace(_raw=object()), SimpleNamespace(_raw=object()),
+                               [[(0, 16, 0, 0)]])
+    context.create_pool_bcast(SimpleNamespace(_raw=object()), [[(0, 16, 0)]])
+    assert ('id', {'src': 2, 'group': control}) in used
+    assert ('barrier', {'group': control}) in used
+    assert used.count(('barrier', {'group': control})) == 2
+
+
+@pytest.mark.parametrize('remote_error', ['sizing', 'p_spec', 'protocol'])
+def test_failed_activation_agrees_before_entering_device_registration(monkeypatch, remote_error):
+    runtime = PoolRuntime.__new__(PoolRuntime)
+    runtime.state = READY
+    runtime.comm_ctx = SimpleNamespace(all_states=[], forward_prefetch_depth=1)
+    runtime.groups, runtime.win_cur = [], 0
+    runtime.comm_group = SimpleNamespace(size=lambda: 2)
+    runtime.ext = None
+    calls = []
+
+    def gather(outputs, payload, **kwargs):
+        other = list(payload)
+        if remote_error == 'sizing':
+            other[0] = 'invalid ring config'
+        elif remote_error == 'p_spec':
+            other[1] = ((1024,), (False,), 2, 0, (), 0, 2048)
+        else:
+            other[4] = (('DMUON_POOL_REDUCE', 'nccl'),)
+        outputs[:] = [payload, tuple(other)]
+        calls.append(1)
+
+    monkeypatch.setattr(torch.distributed, 'all_gather_object', gather)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: pytest.fail('unsafe device activation'))
+    runtime._activate()
+    assert runtime.state == DISABLED
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('state,registered,leased,expected', [
+    (READY, True, True, False), (DISABLED, True, True, False),
+    (ACTIVE, False, True, False), (ACTIVE, True, False, False),
+    (ACTIVE, True, True, True),
+])
+def test_broadcast_requires_transport_and_active_storage(state, registered, leased, expected):
+    calls = []
+    group = PoolGroup.__new__(PoolGroup)
+    group.rt = SimpleNamespace(state=state, bc=SimpleNamespace(run=lambda *args: calls.append(args))
+                               if registered else None, stats=Counter())
+    group.bc_region = 2
+    group.p_lease = 0 if leased else None
+    group.p_start = 512
+    assert group.dispatch_broadcast() == expected
+    assert calls == ([(2, 512)] if expected else [])
+
+
+def test_frozen_region_targets_each_matrix_owner_without_model_tags():
+    packed = torch.zeros(128, dtype=torch.bfloat16)
+    matrices = torch.zeros(192, dtype=torch.bfloat16)
+    group = PoolGroup.__new__(PoolGroup)
+    group.esize = 2
+    group.p_sub = {(1, 0): 0}
+    group.matrix_offsets = {id(matrices): 512}
+    group.group = SimpleNamespace(
+        _packed_buf_by_owner={(1, 0): packed},
+        _matrix_params=SimpleNamespace(broadcast_runs=[
+            (matrices, 0, 64, (0, 0)), (matrices, 64, 128, (1, 0)),
+        ]),
+    )
+    assert group.bcast_table() == [(0, 256, 1), (512, 128, 0), (640, 256, 1)]
+
+
+@pytest.mark.parametrize('layout,shape', [
+    (MatrixLayout.view(3, 4, 8), (12, 8)),
+    (MatrixLayout.view(2, 3, 4, 8).permute(1, 0, 2, 3), (24, 8)),
+    (MatrixLayout.view(3, 8, 2, 4).permute(0, 2, 1, 3), (3, 8, 8)),
+])
+def test_matrix_gradients_gather_into_the_requested_pool_views(layout, shape):
+    from dmuon._backends.fsdp2.matrix_group import MatrixParamGroup
+    from dmuon._core.layout_copy import CopyExecutor
+
+    compiled = layout.compile(shape)
+    gradient = torch.arange(torch.tensor(shape).prod(), dtype=torch.float32).view(shape)
+    parameter = SimpleNamespace(grad=gradient.clone())
+    parent = type('Parent', (), {})()
+    parent._unsharded_param = parameter
+    parent.layout = compiled
+    units = [SimpleNamespace(_unsharded_param=SimpleNamespace(requires_grad=True),
+                             matrix_spec=spec, _layout_grad=None, _grad_dtype=torch.bfloat16)
+             for spec in compiled.matrices]
+    group = MatrixParamGroup.__new__(MatrixParamGroup)
+    group.entries = {parent: units}
+    group.copy_executor = CopyExecutor()
+    pool = torch.empty(gradient.numel(), dtype=torch.bfloat16)
+    destinations = {id(unit): pool.narrow(0, unit.matrix_spec.offset, unit.matrix_spec.numel)
+                    .view(unit.matrix_spec.shape) for unit in units}
+    group.split_gradients(destinations)
+    torch.testing.assert_close(pool, compiled.pack(gradient).to(torch.bfloat16), rtol=0, atol=0)
+    assert parameter.grad is None
+    assert all(u._layout_grad.data_ptr() == destinations[id(u)].data_ptr() for u in units)
+
+
+@pytest.mark.parametrize('defer_env,expect_static', [('1', True), ('0', False)])
+def test_compute_ring_specs_handles_root_deferred_sharded_adamw(monkeypatch, defer_env, expect_static):
+    monkeypatch.setenv('DMUON_DEFER_SHARDED_ADAMW_REDUCE_TO_ROOT', defer_env)
+
+    sharded_p = SimpleNamespace(uses_sharded_adamw=lambda: True)
+    plain_p = SimpleNamespace(uses_sharded_adamw=lambda: False)
+    g0 = SimpleNamespace(group=SimpleNamespace(params=[plain_p, sharded_p]), p_bytes=1024, g_bytes=1024)
+    g1 = SimpleNamespace(group=SimpleNamespace(params=[plain_p, sharded_p]), p_bytes=2048, g_bytes=2048)
+    g2 = SimpleNamespace(group=SimpleNamespace(params=[plain_p]), p_bytes=1536, g_bytes=1536)
+
+    runtime = PoolRuntime.__new__(PoolRuntime)
+    runtime.groups = [g0, g1, g2]
+    runtime.comm_ctx = SimpleNamespace(
+        all_states=[
+            SimpleNamespace(group=g0.group, reshard_after_forward=True),
+            SimpleNamespace(group=g1.group, reshard_after_forward=True),
+            SimpleNamespace(group=g2.group, reshard_after_forward=True),
+        ],
+        forward_prefetch_depth=1,
+    )
+
+    (_p_spec, _g_spec, p_static, p_base, p_cap, p_bytes,
+     g_static, g_base, g_cap, g_bytes) = runtime._compute_ring_specs()
+
+    if expect_static:
+        assert p_static == {0: 0, 1: 1024}
+        assert g_static == {0: 0, 1: 1024}
+        assert p_base == 3072 and g_base == 3072
+        assert p_cap == 1536 and g_cap == 1536
+        assert p_bytes == 4608 and g_bytes == 4608
+    else:
+        assert p_static == {} and g_static == {}
+        assert p_base == 0 and g_base == 0
+        # top_live(2) = 2048 + 1536 = 3584, plus s_max = 2048 -> 5632
+        assert p_cap == 5632 and g_cap == 5632
+        assert p_bytes == 5632 and g_bytes == 5632
+
+
+def test_setup_nccl_sdk_discovery(monkeypatch, tmp_path):
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location('dmuon_setup_mod', Path(__file__).parents[2] / 'setup.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Explicit disable via DMUON_NCCL_ROOT=0
+    monkeypatch.setenv('DMUON_NCCL_ROOT', '0')
+    assert mod._discover_nccl_sdk('/fake/cuda') is None
+
+    # Valid explicit SDK path
+    sdk = tmp_path / 'nccl_ok'
+    (sdk / 'include').mkdir(parents=True)
+    (sdk / 'lib').mkdir()
+    (sdk / 'include' / 'nccl.h').write_text('#define NCCL_MAJOR 2\n#define NCCL_MINOR 30\n#define NCCL_PATCH 4\n')
+    (sdk / 'include' / 'nccl_device.h').write_text('// device api\n')
+    (sdk / 'lib' / 'libnccl.so.2').write_bytes(b'')
+    monkeypatch.setattr(mod, '_nvcc_supports_sm90', lambda _c: True)
+    monkeypatch.setenv('DMUON_NCCL_ROOT', str(sdk))
+    assert mod._discover_nccl_sdk('/fake/cuda') == (sdk / 'include', sdk / 'lib')
+
+    # Invalid explicit SDK path raises immediately
+    bad = tmp_path / 'nccl_bad'
+    bad.mkdir()
+    monkeypatch.setenv('DMUON_NCCL_ROOT', str(bad))
+    with pytest.raises(RuntimeError, match='DMUON_NCCL_ROOT'):
+        mod._discover_nccl_sdk('/fake/cuda')
+
+    # Unset DMUON_NCCL_ROOT auto-detects from CUDA_HOME when compatible
+    monkeypatch.delenv('DMUON_NCCL_ROOT', raising=False)
+    assert mod._discover_nccl_sdk(str(sdk)) == (sdk / 'include', sdk / 'lib')
+
+
+def test_ineligible_rejects_non_default_ownership_domain_reduce_semantics(monkeypatch):
+    from dmuon._pool.runtime import _ineligible
+
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda _dev: (9, 0))
+    base_group = SimpleNamespace(
+        device=torch.device('cuda:0'),
+        _comm_dtype=torch.bfloat16,
+        _packed_buf_by_owner={(0, 0): object()},
+        _matrix_params=None,
+        _dp_group=SimpleNamespace(size=lambda: 8),
+        _grad_reduce_op='avg',
+        _grad_scale=1.0,
+        params=[],
+    )
+    assert _ineligible(base_group) is None
+
+    sum_group = SimpleNamespace(**{**base_group.__dict__, '_grad_reduce_op': 'sum'})
+    assert _ineligible(sum_group) == 'AVG gradient reduction required'
+
+    scaled_group = SimpleNamespace(**{**base_group.__dict__, '_grad_scale': 0.5})
+    assert _ineligible(scaled_group) == 'unit grad_scale required'
+
+
+def test_setup_build_cuda_master_switch(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location('dmuon_setup_mod2', Path(__file__).parents[2] / 'setup.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setenv('DMUON_BUILD_CUDA', '0')
+    exts, cmdclass = mod._extension_config()
+    assert exts == []
+    assert cmdclass == {}
+
+
+def test_backend_status_reports_native_extensions():
+    import dmuon
+
+    st = dmuon.get_backend_status()
+    for key in ('fast_clip_cuda', 'layout_copy_cuda', 'pool_steer', 'comm_cuda'):
+        assert key in st
+        assert isinstance(st[key], bool)
+
+
+def test_pool_strict_mode_raises_on_disable(monkeypatch):
+    import dmuon._pool.runtime as pr
+
+    monkeypatch.setattr(pr, '_switch', None)
+    monkeypatch.setattr(pr, '_strict', None)
+    monkeypatch.setenv('DMUON_POOL', 'strict')
+    assert pr.requested() is True
+    assert pr.strict_requested() is True
+
+    rt = PoolRuntime.__new__(PoolRuntime)
+    rt.ext = None
+    with pytest.raises(RuntimeError, match='DMUON_POOL=strict: missing comm'):
+        rt._disable('missing comm')
