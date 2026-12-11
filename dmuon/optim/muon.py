@@ -1684,7 +1684,8 @@ class Muon(Optimizer):
         # CUDA parameters. Unbatched params (B == 1, TP, CPU/NPU, direct, or
         # large matrices where single-matrix SYRK wins) fall through unchanged.
         batched_param_ids: set[int] = set()
-        if self._ns.backend == "gram":
+        ns = getattr(self, "_ns", None)
+        if ns is not None and getattr(ns, "backend", None) == "gram":
             from dmuon.optim.batched_ns import (
                 BatchedMuonExecutor,
                 batched_ns_enabled,
