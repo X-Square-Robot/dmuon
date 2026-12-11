@@ -12,7 +12,7 @@ Hardware and software requirements:
 - **GPU & CUDA**: SM90 or newer GPUs with CUDA ≥ 12.0.
 - **Intra-node fabric (single-node & multi-node)**: NVSwitch / NVLink Multicast (NVLS / LSA Multimem) supporting `ncclMemAlloc` symmetric multicast windows. PCIe-only systems without NVLS are unsupported.
 - **Inter-node fabric (multi-node only)**: Rail-Aligned RDMA (InfiniBand or RoCE) with hardware GPUDirect Async Kernel-Initiated (**GDAKI**) networking (`NCCL_GIN_TYPE_GDAKI` + `NCCL_GIN_CONNECTION_RAIL`; proxy GIN mode is unsupported).
-- **Software**: PyTorch 2.9–2.10 (for `_pool_steer`), BF16 parameters and gradients, and a matching NCCL ≥ 2.30.4 SDK/runtime providing `include/nccl_device.h` and `libnccl.so.2`. Initialization uses a Gloo control group for registration readiness; training payloads stay on the GPU communication path.
+- **Software**: PyTorch ≥ 2.8 (for `_pool_steer`), BF16 parameters and gradients, and a matching NCCL ≥ 2.30.4 SDK/runtime providing `include/nccl_device.h` and `libnccl.so.2`. Initialization uses a Gloo control group for registration readiness; training payloads stay on the GPU communication path.
 
 When installing with `pip install -e . --no-build-isolation`, `setup.py` automatically detects a compatible NCCL ≥ 2.30.4 SDK in the active Python environment or CUDA paths. Ensure training loads that same `libnccl.so.2` at runtime (e.g., via an upgraded `nvidia-nccl` wheel or `LD_PRELOAD`). If your environment needs a custom SDK path, the legacy `DMUON_NCCL_ROOT=/path/to/nccl` override is still accepted (deprecated and scheduled for removal):
 

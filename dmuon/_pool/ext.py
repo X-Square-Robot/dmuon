@@ -31,8 +31,8 @@ def load():
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     src = os.path.join(here, "csrc", "pool_steer.cpp")
     version = tuple(int(v) for v in torch.__version__.split("+")[0].split(".")[:2])
-    if not (2, 9) <= version <= (2, 10):
-        raise RuntimeError("the pool allocator currently supports PyTorch 2.9 and 2.10")
+    if version < (2, 8):
+        raise RuntimeError(f"the pool allocator requires PyTorch >= 2.8 (found {torch.__version__})")
     with open(src, "rb") as source:
         digest = hashlib.sha256(source.read()).hexdigest()[:12]
     tag = torch.__version__.replace("+", "_").replace(".", "_")

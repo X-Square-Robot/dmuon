@@ -85,7 +85,17 @@ def collectives(device):
                         acc = (acc + node_partials[(owner_node + step) % nodes]).to(torch.bfloat16)
                     expected = (acc.float() * (1.0 / world)).to(torch.bfloat16)
                 oracle = expected[src // 2:(src + count) // 2]
-                torch.testing.assert_close(actual, oracle, rtol=0, atol=0)
+                if torch.cuda.get_device_capability(device)[0] >= 10:
+                    # SM100+ NVLS hardware multimem.ld_reduce can differ from sequential
+                    # FP32 sum + RN rounding by at most 1 BF16 ULP.
+                    au = actual.view(torch.uint16).int()
+                    ou = oracle.view(torch.uint16).int()
+                    ai = torch.where(au < 0x8000, au, 0x8000 - au)
+                    oi = torch.where(ou < 0x8000, ou, 0x8000 - ou)
+                    max_ulp = int((ai - oi).abs().max().item())
+                    assert max_ulp <= 1, f"NVLS BF16 reduce exceeded 1 ULP: max_ulp={max_ulp}"
+                else:
+                    torch.testing.assert_close(actual, oracle, rtol=0, atol=0)
     torch.cuda.synchronize()
     if rank == 0:
         print(json.dumps({'collective_parity': 'pass', 'iterations': 12,
@@ -235,7 +245,7 @@ def train(args, device):
     state = dmuon.get_model_state_dict(model, rank0_only=False)
     runtime = getattr(model._dedicated_comm_ctx, '_dmuon_pool_runtime', None)
     stats = runtime.summary() if runtime is not None else {'state': 'native'}
-    if os.environ.get('DMUON_POOL', '0') == '1':
+    if os.environ.get('DMUON_POOL', '0').strip().lower() in ('1', 'strict'):
         assert stats['state'] == 'active', stats
         if not args.hsdp and not args.native_transports:
             assert stats.get('bcast_kernel_calls', 0) > 0, stats

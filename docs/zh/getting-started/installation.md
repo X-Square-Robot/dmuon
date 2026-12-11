@@ -12,7 +12,7 @@
 | 目标平台 | 安装命令 | 包含的加速算子 |
 |---|---|---|
 | **CUDA SM80**（A100 / A800） | `pip install -e ".[syrk]" --no-build-isolation` | CuteDSL SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` |
-| **CUDA SM90+**（H100 / H200） | `pip install -e ".[quack]" --no-build-isolation` | Quack SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` + `_pool_steer`（PyTorch 2.9–2.10）+ `_comm_cuda`（检测到 NCCL ≥ 2.30.4 且含 `nccl_device.h` 时） |
+| **CUDA SM90+**（H100 / H200） | `pip install -e ".[quack]" --no-build-isolation` | Quack SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` + `_baddbmm_lt_cuda` + `_muon_fused_cuda` + `_pool_steer`（PyTorch ≥ 2.8）+ `_comm_cuda`（检测到 NCCL ≥ 2.30.4 且含 `nccl_device.h` 时） |
 | **Ascend 950DT**（实验性） | `DMUON_BUILD_CUDA=0 pip install -e . --no-build-isolation` | 原生 NPU/HCCL + 可选上游 TileLang v0.1.15 |
 | **纯 Python / CPU / 开发测试** | `pip install -e .`（或 `pip install -e ".[dev]"`） | 纯 PyTorch 回退实现（零原生编译） |
 
@@ -28,7 +28,7 @@ cd dmuon
 | 要求 | 最低版本 | 说明 |
 |---|---|---|
 | Python | 3.10 | 内部使用了 `match` 语法 |
-| PyTorch | 2.6 | FSDP2 `fully_shard` 要求 ≥ 2.6；`_pool_steer` 适配 PyTorch 2.9–2.10 |
+| PyTorch | 2.6 | FSDP2 `fully_shard` 要求 ≥ 2.6；`_pool_steer` 要求 PyTorch ≥ 2.8 |
 | CUDA | 11.8 / 12.1 / 12.4 | `_comm_cuda`（SM90+）要求 CUDA ≥ 12.0 |
 | GPU SM | SM80+ | SYRK 需要 SM80+；对称池设备通信需要 SM90+ 且支持 NVSwitch/NVLS |
 | NCCL | 随 PyTorch 附带 | `_comm_cuda` 需要 NCCL ≥ 2.30.4 且包含 `nccl_device.h` |
@@ -71,7 +71,7 @@ SM90 GPU 上所有原生扩展均正常加载时的预期输出：
 
 - **`dmuon._fast_clip_cuda`**：面向 `regular` / `muon` / `adamw` 的融合分段 L2 梯度裁剪。运行时开关：`DMUON_FAST_CLIP=0`（禁用）、`DMUON_FAST_CLIP_CHUNK_SIZE`（默认 `262144`）、`DMUON_FAST_CLIP_VERBOSE=1`（加载失败时直接抛错）。
 - **`dmuon._layout_copy_cuda`**：在 wrapping 边界合并参数布局转换与精度搬运。详见[矩阵布局](../guides/matrix-layouts.md#build-and-backends)。
-- **`dmuon._pool_steer`**：对称池梯度重定向所用的 CUDA 分配器封装（仅在 PyTorch 2.9–2.10 自动编译，其他版本会干净跳过，不阻断安装）。
+- **`dmuon._pool_steer`**：对称池梯度重定向所用的 CUDA 分配器封装（在 PyTorch ≥ 2.8 自动编译，更早版本会干净跳过，不阻断安装）。
 - **`dmuon._comm_cuda`**：对称池零拷贝设备端广播与规约算子（检测到 CUDA ≥ 12.0 且 NCCL ≥ 2.30.4 含 `nccl_device.h` 时自动编译）。
 
 ### 编译开关
@@ -117,7 +117,7 @@ SYRK 内核利用 Gram 矩阵对称性，在 Newton-Schulz 上实现约 1.5 倍�
 | **GPU 与 CUDA** | SM90 及以上（Hopper+），CUDA ≥ 12.0 |
 | **机内互联**（单机与多机均必需） | **NVSwitch / NVLink Multicast（NVLS / LSA Multimem）**，支持 `ncclMemAlloc` 对称多播窗口（无 NVLS 的纯 PCIe 机器不可用） |
 | **跨机互联**（多机必需） | **Rail-Aligned RDMA + GDAKI**（InfiniBand / RoCE 配合支持硬件 GPUDirect Async Kernel-Initiated 的网卡驱动与固件；不支持 PROXY 模式） |
-| **软件栈** | PyTorch **2.9–2.10**（`_pool_steer` 所需）+ **NCCL ≥ 2.30.4**（含 `include/nccl_device.h` 且运行期 `libnccl.so.2` 一致） |
+| **软件栈** | PyTorch **≥ 2.8**（`_pool_steer` 所需）+ **NCCL ≥ 2.30.4**（含 `include/nccl_device.h` 且运行期 `libnccl.so.2` 一致） |
 
 ### 编译与运行库对齐
 

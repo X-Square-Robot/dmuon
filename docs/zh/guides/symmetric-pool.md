@@ -11,7 +11,7 @@
 - **GPU 与 CUDA**：SM90 及以上 GPU，CUDA ≥ 12.0。
 - **机内互联（单机与多机均必需）**：支持 NVSwitch / NVLink Multicast（NVLS / LSA Multimem）及 `ncclMemAlloc` 对称窗口多播注册（无 NVLS 的纯 PCIe 机器不可用）。
 - **跨机互联（多机必需）**：支持硬件 GPUDirect Async Kernel-Initiated（**GDAKI**）的 Rail-Aligned RDMA 网络（InfiniBand / RoCE，`NCCL_GIN_TYPE_GDAKI` + `NCCL_GIN_CONNECTION_RAIL`；不支持 PROXY 模式）。
-- **软件栈**：PyTorch 2.9–2.10（`_pool_steer` 所需）、BF16 参数与梯度、以及带 device API 的 NCCL ≥ 2.30.4 SDK 与匹配运行库（含 `include/nccl_device.h` 和 `libnccl.so.2`）。初始化阶段使用 Gloo 控制组同步注册状态，训练数据搬运全部走 GPU 通信算子。
+- **软件栈**：PyTorch ≥ 2.8（`_pool_steer` 所需）、BF16 参数与梯度、以及带 device API 的 NCCL ≥ 2.30.4 SDK 与匹配运行库（含 `include/nccl_device.h` 和 `libnccl.so.2`）。初始化阶段使用 Gloo 控制组同步注册状态，训练数据搬运全部走 GPU 通信算子。
 
 执行 `pip install -e . --no-build-isolation` 时，`setup.py` 会自动探测当前 Python 环境或 CUDA 路径下兼容的 NCCL ≥ 2.30.4 SDK。请确保训练运行期加载同一份 `libnccl.so.2`（例如升级 `nvidia-nccl` wheel 或设置 `LD_PRELOAD`）。如需临时指定自定义 SDK 路径，旧开关 `DMUON_NCCL_ROOT=/path/to/nccl` 仍可用（已标记弃用，计划在后续版本移除）：
 

@@ -43,12 +43,11 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
-
-#define DMUON_TORCH_AT_LEAST(maj, min) \
-  (TORCH_VERSION_MAJOR > (maj) || (TORCH_VERSION_MAJOR == (maj) && TORCH_VERSION_MINOR >= (min)))
 
 namespace CA = c10::cuda::CUDACachingAllocator;
 
@@ -155,9 +154,109 @@ std::optional<Key> signature(size_t n) {
   return Key{it->second, static_cast<int64_t>(seq - it->first), idx, static_cast<int64_t>(n), phase};
 }
 
-struct SteerAllocator final : public CA::CUDAAllocator {
+// Compile-time forwarding mixin for CA::CUDAAllocator virtual methods.
+// Automatically detects whether METHOD exists on the installed PyTorch version's
+// CUDAAllocator and forwards it with its exact signature (argument count, types,
+// return type, and const-qualification), eliminating hardcoded PyTorch version gates.
+#define DMUON_OPT_FWD(METHOD)                                                                      \
+  template <typename T, typename = void>                                                           \
+  struct SigOf_##METHOD {                                                                          \
+    using type = void;                                                                             \
+  };                                                                                               \
+  template <typename T>                                                                            \
+  struct SigOf_##METHOD<T, std::void_t<decltype(&T::METHOD)>> {                                    \
+    using type = decltype(&T::METHOD);                                                             \
+  };                                                                                               \
+  template <typename Base, typename Sig>                                                           \
+  struct FwdImpl_##METHOD : Base {                                                                 \
+    using Base::Base;                                                                              \
+  };                                                                                               \
+  template <typename Base, typename C, typename Ret, typename... Args>                             \
+  struct FwdImpl_##METHOD<Base, Ret (C::*)(Args...)> : Base {                                      \
+    using Base::Base;                                                                              \
+    Ret METHOD(Args... args) override { return this->base->METHOD(std::forward<Args>(args)...); }  \
+  };                                                                                               \
+  template <typename Base, typename C, typename Ret, typename... Args>                             \
+  struct FwdImpl_##METHOD<Base, Ret (C::*)(Args...) const> : Base {                                \
+    using Base::Base;                                                                              \
+    Ret METHOD(Args... args) const override {                                                      \
+      return this->base->METHOD(std::forward<Args>(args)...);                                      \
+    }                                                                                              \
+  };                                                                                               \
+  template <typename Base>                                                                         \
+  struct Fwd_##METHOD : FwdImpl_##METHOD<Base, typename SigOf_##METHOD<CA::CUDAAllocator>::type> { \
+    using Parent = FwdImpl_##METHOD<Base, typename SigOf_##METHOD<CA::CUDAAllocator>::type>;       \
+    using Parent::Parent;                                                                          \
+  };
+
+DMUON_OPT_FWD(raw_deleter)
+DMUON_OPT_FWD(copy_data)
+DMUON_OPT_FWD(is_simple_data_ptr)
+DMUON_OPT_FWD(raw_alloc)
+DMUON_OPT_FWD(raw_alloc_with_stream)
+DMUON_OPT_FWD(raw_delete)
+DMUON_OPT_FWD(init)
+DMUON_OPT_FWD(initialized)
+DMUON_OPT_FWD(getMemoryFraction)
+DMUON_OPT_FWD(setMemoryFraction)
+DMUON_OPT_FWD(getExpandableSegmentSizes)
+DMUON_OPT_FWD(emptyCache)
+DMUON_OPT_FWD(enable)
+DMUON_OPT_FWD(isEnabled)
+DMUON_OPT_FWD(cacheInfo)
+DMUON_OPT_FWD(getBaseAllocation)
+DMUON_OPT_FWD(getDeviceStats)
+DMUON_OPT_FWD(resetAccumulatedStats)
+DMUON_OPT_FWD(resetPeakStats)
+DMUON_OPT_FWD(snapshot)
+DMUON_OPT_FWD(beginAllocateToPool)
+DMUON_OPT_FWD(endAllocateToPool)
+DMUON_OPT_FWD(markCaptureBegin)
+DMUON_OPT_FWD(markCaptureEnd)
+DMUON_OPT_FWD(releasePool)
+DMUON_OPT_FWD(getPoolUseCount)
+DMUON_OPT_FWD(ensureExistsAndIncrefPool)
+DMUON_OPT_FWD(createOrIncrefPool)
+DMUON_OPT_FWD(setUseOnOOM)
+DMUON_OPT_FWD(setNoSplit)
+DMUON_OPT_FWD(checkPoolLiveAllocations)
+DMUON_OPT_FWD(shareIpcHandle)
+DMUON_OPT_FWD(getIpcDevPtr)
+DMUON_OPT_FWD(isHistoryEnabled)
+DMUON_OPT_FWD(getContextForPointer)
+DMUON_OPT_FWD(recordHistory)
+DMUON_OPT_FWD(recordAnnotation)
+DMUON_OPT_FWD(pushCompileContext)
+DMUON_OPT_FWD(popCompileContext)
+DMUON_OPT_FWD(supportsUserMetadata)
+DMUON_OPT_FWD(setUserMetadata)
+DMUON_OPT_FWD(getUserMetadata)
+DMUON_OPT_FWD(annotateMemory)
+DMUON_OPT_FWD(attachOutOfMemoryObserver)
+DMUON_OPT_FWD(attachOomRejectionObserver)
+DMUON_OPT_FWD(attachAllocatorTraceTracker)
+DMUON_OPT_FWD(enablePeerAccess)
+DMUON_OPT_FWD(memcpyAsync)
+DMUON_OPT_FWD(getCheckpointState)
+DMUON_OPT_FWD(setCheckpointPoolState)
+DMUON_OPT_FWD(allocateWithAddress)
+
+#undef DMUON_OPT_FWD
+
+template <typename Base, template <typename> class... Mixins>
+struct ApplyMixins;
+template <typename Base>
+struct ApplyMixins<Base> {
+  using type = Base;
+};
+template <typename Base, template <typename> class Head, template <typename> class... Tail>
+struct ApplyMixins<Base, Head, Tail...> {
+  using type = typename ApplyMixins<Head<Base>, Tail...>::type;
+};
+
+struct SteerAllocatorBase : public CA::CUDAAllocator {
   CA::CUDAAllocator* base;
-  explicit SteerAllocator(CA::CUDAAllocator* b) : base(b) {}
+  explicit SteerAllocatorBase(CA::CUDAAllocator* b) : base(b) {}
 
   c10::DataPtr allocate(size_t n) override {
     ++g_calls;
@@ -211,69 +310,37 @@ struct SteerAllocator final : public CA::CUDAAllocator {
     g_trace[d.get()] = *key;
     return d;
   }
-  c10::DeleterFnPtr raw_deleter() const override { return base->raw_deleter(); }
-  void copy_data(void* d, const void* s, std::size_t c) const override { base->copy_data(d, s, c); }
-  bool is_simple_data_ptr(const c10::DataPtr& p) const override { return base->is_simple_data_ptr(p); }
-  void* raw_alloc(size_t n) override { return base->raw_alloc(n); }
-  void* raw_alloc_with_stream(size_t n, cudaStream_t s) override { return base->raw_alloc_with_stream(n, s); }
-  void raw_delete(void* p) override { base->raw_delete(p); }
-  void init(int c) override { base->init(c); }
-  bool initialized() override { return base->initialized(); }
-  double getMemoryFraction(c10::DeviceIndex d) override { return base->getMemoryFraction(d); }
-  void setMemoryFraction(double f, c10::DeviceIndex d) override { base->setMemoryFraction(f, d); }
-  void emptyCache(c10::cuda::MempoolId_t id) override { base->emptyCache(id); }
-  void enable(bool v) override { base->enable(v); }
-  bool isEnabled() const override { return base->isEnabled(); }
-  void cacheInfo(c10::DeviceIndex d, size_t* l) override { base->cacheInfo(d, l); }
-  void* getBaseAllocation(void* p, size_t* s) override { return base->getBaseAllocation(p, s); }
+
+  // recordStream is overloaded (CUDAStream and c10::Stream), so forward CUDAStream directly.
+  using CA::CUDAAllocator::recordStream;
   void recordStream(const c10::DataPtr& p, c10::cuda::CUDAStream s) override { base->recordStream(p, s); }
-  c10::CachingDeviceAllocator::DeviceStats getDeviceStats(c10::DeviceIndex d) override { return base->getDeviceStats(d); }
-  void resetAccumulatedStats(c10::DeviceIndex d) override { base->resetAccumulatedStats(d); }
-  void resetPeakStats(c10::DeviceIndex d) override { base->resetPeakStats(d); }
-  CA::SnapshotInfo snapshot(c10::cuda::MempoolId_t id) override { return base->snapshot(id); }
-  void beginAllocateToPool(c10::DeviceIndex d, c10::cuda::MempoolId_t id, std::function<bool(cudaStream_t)> f) override {
-    base->beginAllocateToPool(d, id, std::move(f));
-  }
-  void endAllocateToPool(c10::DeviceIndex d, c10::cuda::MempoolId_t id) override { base->endAllocateToPool(d, id); }
-  void releasePool(c10::DeviceIndex d, c10::cuda::MempoolId_t id) override { base->releasePool(d, id); }
-  int getPoolUseCount(c10::DeviceIndex d, c10::cuda::MempoolId_t id) override { return base->getPoolUseCount(d, id); }
-  void createOrIncrefPool(c10::DeviceIndex d, c10::cuda::MempoolId_t id, CA::CUDAAllocator* a) override {
-    base->createOrIncrefPool(d, id, a);
-  }
-  void setUseOnOOM(c10::DeviceIndex d, c10::cuda::MempoolId_t id) override { base->setUseOnOOM(d, id); }
-  bool checkPoolLiveAllocations(c10::DeviceIndex d, c10::cuda::MempoolId_t id, const std::unordered_set<void*>& e) override {
-    return base->checkPoolLiveAllocations(d, id, e);
-  }
-  CA::ShareableHandle shareIpcHandle(void* p) override { return base->shareIpcHandle(p); }
-  std::shared_ptr<void> getIpcDevPtr(std::string h) override { return base->getIpcDevPtr(std::move(h)); }
-  bool isHistoryEnabled() override { return base->isHistoryEnabled(); }
-  void recordHistory(bool en, CA::CreateContextFn ctx, size_t m, CA::RecordContext w, bool c) override {
-    base->recordHistory(en, std::move(ctx), m, w, c);
-  }
-  void recordAnnotation(const std::vector<std::pair<std::string, std::string>>& md) override { base->recordAnnotation(md); }
-  void pushCompileContext(std::string& md) override { base->pushCompileContext(md); }
-  void popCompileContext() override { base->popCompileContext(); }
-  void attachOutOfMemoryObserver(CA::OutOfMemoryObserver o) override { base->attachOutOfMemoryObserver(std::move(o)); }
-  void attachAllocatorTraceTracker(CA::AllocatorTraceTracker t) override { base->attachAllocatorTraceTracker(std::move(t)); }
-  void enablePeerAccess(c10::DeviceIndex a, c10::DeviceIndex b) override { base->enablePeerAccess(a, b); }
-  cudaError_t memcpyAsync(void* dst, int dd, const void* src, int sd, size_t n, cudaStream_t s, bool p2p) override {
-    return base->memcpyAsync(dst, dd, src, sd, n, s, p2p);
-  }
-  std::shared_ptr<CA::AllocatorState> getCheckpointState(c10::DeviceIndex d, c10::cuda::MempoolId_t id) override {
-    return base->getCheckpointState(d, id);
-  }
-  CA::CheckpointDelta setCheckpointPoolState(c10::DeviceIndex d, std::shared_ptr<CA::AllocatorState> s) override {
-    return base->setCheckpointPoolState(d, std::move(s));
-  }
-#if DMUON_TORCH_AT_LEAST(2, 10)
-  std::vector<CA::StreamSegmentSize> getExpandableSegmentSizes(c10::DeviceIndex d) override {
-    return base->getExpandableSegmentSizes(d);
-  }
-  void setNoSplit(c10::DeviceIndex d, c10::cuda::MempoolId_t id) override { base->setNoSplit(d, id); }
-  void setUserMetadata(const std::string& md) override { base->setUserMetadata(md); }
-  std::string getUserMetadata() override { return base->getUserMetadata(); }
-#endif
+
   std::string name() override { return "dmuon_pool_steer(" + base->name() + ")"; }
+};
+
+using SteerAllocatorImpl = ApplyMixins<
+    SteerAllocatorBase,
+    Fwd_raw_deleter, Fwd_copy_data, Fwd_is_simple_data_ptr,
+    Fwd_raw_alloc, Fwd_raw_alloc_with_stream, Fwd_raw_delete,
+    Fwd_init, Fwd_initialized,
+    Fwd_getMemoryFraction, Fwd_setMemoryFraction, Fwd_getExpandableSegmentSizes,
+    Fwd_emptyCache, Fwd_enable, Fwd_isEnabled,
+    Fwd_cacheInfo, Fwd_getBaseAllocation,
+    Fwd_getDeviceStats, Fwd_resetAccumulatedStats, Fwd_resetPeakStats,
+    Fwd_snapshot,
+    Fwd_beginAllocateToPool, Fwd_endAllocateToPool, Fwd_markCaptureBegin, Fwd_markCaptureEnd,
+    Fwd_releasePool, Fwd_getPoolUseCount, Fwd_ensureExistsAndIncrefPool, Fwd_createOrIncrefPool,
+    Fwd_setUseOnOOM, Fwd_setNoSplit, Fwd_checkPoolLiveAllocations,
+    Fwd_shareIpcHandle, Fwd_getIpcDevPtr,
+    Fwd_isHistoryEnabled, Fwd_getContextForPointer, Fwd_recordHistory,
+    Fwd_recordAnnotation, Fwd_pushCompileContext, Fwd_popCompileContext,
+    Fwd_supportsUserMetadata, Fwd_setUserMetadata, Fwd_getUserMetadata, Fwd_annotateMemory,
+    Fwd_attachOutOfMemoryObserver, Fwd_attachOomRejectionObserver, Fwd_attachAllocatorTraceTracker,
+    Fwd_enablePeerAccess, Fwd_memcpyAsync,
+    Fwd_getCheckpointState, Fwd_setCheckpointPoolState, Fwd_allocateWithAddress>::type;
+
+struct SteerAllocator final : public SteerAllocatorImpl {
+  using SteerAllocatorImpl::SteerAllocatorImpl;
 };
 SteerAllocator* g_alloc = nullptr;
 
@@ -448,9 +515,24 @@ at::Tensor device_buffer(int64_t nbytes) {
   auto opts = at::TensorOptions().dtype(at::kByte).device(at::kCUDA, c10::cuda::current_device());
   return at::from_blob(p, {nbytes}, [](void* q) { cudaFree(q); }, opts);
 }
-// release the free cached blocks of one private memory pool only (the rest of the cache stays as is)
+// release the free cached blocks of one private memory pool only (PyTorch >= 2.8);
+// falls back to global emptyCache() on older PyTorch headers whose emptyCache takes no arguments.
+template <typename Alloc, typename = void>
+struct HasEmptyCacheMempool : std::false_type {};
+template <typename Alloc>
+struct HasEmptyCacheMempool<
+    Alloc, std::void_t<decltype(std::declval<Alloc*>()->emptyCache(std::declval<c10::cuda::MempoolId_t>()))>>
+    : std::true_type {};
+
 void empty_pool_cache(int64_t id0, int64_t id1) {
-  CA::get()->emptyCache(c10::cuda::MempoolId_t{static_cast<c10::CaptureId_t>(id0), static_cast<c10::CaptureId_t>(id1)});
+  auto* alloc = CA::get();
+  if constexpr (HasEmptyCacheMempool<CA::CUDAAllocator>::value) {
+    alloc->emptyCache(c10::cuda::MempoolId_t{static_cast<c10::CaptureId_t>(id0), static_cast<c10::CaptureId_t>(id1)});
+  } else {
+    (void)id0;
+    (void)id1;
+    alloc->emptyCache();
+  }
 }
 
 }  // namespace

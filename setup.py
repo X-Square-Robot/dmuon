@@ -29,7 +29,14 @@ def _validate_nccl_sdk(root: Path) -> tuple[Path, Path] | None:
     fields = [re.search(rf"#define\s+NCCL_{name}\s+(\d+)", version) for name in ("MAJOR", "MINOR", "PATCH")]
     if any(field is None for field in fields) or tuple(int(f.group(1)) for f in fields) < (2, 30, 4):
         return None
-    libdir = next((root / d for d in ("lib", "lib64") if (root / d / "libnccl.so.2").is_file()), None)
+    libdir = next(
+        (
+            root / d
+            for d in ("lib", "lib64", "lib/x86_64-linux-gnu", "lib/aarch64-linux-gnu")
+            if (root / d / "libnccl.so.2").is_file()
+        ),
+        None,
+    )
     if libdir is None:
         return None
     return include, libdir
@@ -143,7 +150,7 @@ def _extension_config():
     import torch
 
     torch_version = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
-    if (2, 9) <= torch_version <= (2, 10):
+    if torch_version >= (2, 8):
         ext_modules.append(
             CUDAExtension(
                 name="dmuon._pool_steer",
@@ -153,7 +160,7 @@ def _extension_config():
         )
         summary.append("_pool_steer=enabled")
     else:
-        summary.append(f"_pool_steer=skipped(requires PyTorch 2.9-2.10, found {torch.__version__})")
+        summary.append(f"_pool_steer=skipped(requires PyTorch >= 2.8, found {torch.__version__})")
 
     sdk = _discover_nccl_sdk(CUDA_HOME)
     if sdk is not None:
@@ -173,12 +180,11 @@ def _extension_config():
                 ],
                 include_dirs=[str(comm.resolve()), str(include.resolve())],
                 extra_compile_args={
-                    "cxx": ["-O3", "-std=c++17"],
+                    "cxx": ["-O3"],
                     "nvcc": [
                         "-O3",
                         "--expt-relaxed-constexpr",
                         "--expt-extended-lambda",
-                        "-std=c++17",
                         "-gencode=arch=compute_90,code=sm_90",
                         "--threads=2",
                         "-gencode=arch=compute_90,code=compute_90",

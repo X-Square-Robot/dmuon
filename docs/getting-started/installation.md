@@ -13,7 +13,7 @@
 | Target Platform | Command | Included Accelerators |
 |---|---|---|
 | **CUDA SM80** (A100 / A800) | `pip install -e ".[syrk]" --no-build-isolation` | CuteDSL SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` |
-| **CUDA SM90+** (H100 / H200) | `pip install -e ".[quack]" --no-build-isolation` | Quack SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` + `_pool_steer` (PyTorch 2.9–2.10) + `_comm_cuda` (if NCCL ≥ 2.30.4 with `nccl_device.h` is present) |
+| **CUDA SM90+** (H100 / H200) | `pip install -e ".[quack]" --no-build-isolation` | Quack SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` + `_baddbmm_lt_cuda` + `_muon_fused_cuda` + `_pool_steer` (PyTorch ≥ 2.8) + `_comm_cuda` (if NCCL ≥ 2.30.4 with `nccl_device.h` is present) |
 | **Ascend 950DT** (experimental) | `DMUON_BUILD_CUDA=0 pip install -e . --no-build-isolation` | Native NPU/HCCL + optional upstream TileLang v0.1.15 |
 | **Pure Python / CPU / Dev** | `pip install -e .` (or `pip install -e ".[dev]"`) | Pure PyTorch fallbacks (zero native compilation) |
 
@@ -29,7 +29,7 @@ cd dmuon
 | Requirement | Minimum Version | Notes |
 |---|---|---|
 | Python | 3.10 | `match` syntax used internally |
-| PyTorch | 2.6 | FSDP2 (`fully_shard`) API required; `_pool_steer` requires PyTorch 2.9–2.10 |
+| PyTorch | 2.6 | FSDP2 (`fully_shard`) API required; `_pool_steer` requires PyTorch ≥ 2.8 |
 | CUDA | 11.8 / 12.1 / 12.4 | CUDA ≥ 12.0 required for `_comm_cuda` (SM90+) |
 | GPU SM | SM80+ | Required for SYRK (`[syrk]` / `[quack]`); SM90+ with NVSwitch/NVLS for symmetric pool |
 | NCCL | bundled with PyTorch | NCCL ≥ 2.30.4 with `nccl_device.h` required for `_comm_cuda` |
@@ -85,7 +85,7 @@ extensions in one pass:
   casting at wrapping boundaries. See
   [Matrix Layouts](../guides/matrix-layouts.md#build-and-backends).
 - **`dmuon._pool_steer`**: CUDA caching allocator wrapper for symmetric-pool
-  gradient steering (built automatically on PyTorch 2.9–2.10; skipped cleanly on
+  gradient steering (built automatically on PyTorch ≥ 2.8; skipped cleanly on
   other PyTorch versions).
 - **`dmuon._comm_cuda`**: zero-copy device-side broadcast and reduce kernels for
   the symmetric pool (built automatically when CUDA ≥ 12.0 and NCCL ≥ 2.30.4
@@ -140,7 +140,7 @@ reductions (`pool_reduce`) directly between registered pool windows.
 | **GPU & CUDA** | SM90+ (Hopper or newer) + CUDA ≥ 12.0 |
 | **Intra-node fabric** (single-node & multi-node) | **NVSwitch / NVLink Multicast (NVLS / LSA Multimem)** supporting `ncclMemAlloc` symmetric multicast windows (PCIe-only machines without NVLS are unsupported) |
 | **Inter-node fabric** (multi-node) | **Rail-Aligned RDMA + GDAKI** (GPUDirect Async Kernel-Initiated over InfiniBand or RoCE with GDAKI-capable NIC driver/firmware; proxy GIN mode is unsupported) |
-| **Software** | PyTorch **2.9–2.10** (for `_pool_steer`) + **NCCL ≥ 2.30.4** with `include/nccl_device.h` and matching runtime `libnccl.so.2` |
+| **Software** | PyTorch **≥ 2.8** (for `_pool_steer`) + **NCCL ≥ 2.30.4** with `include/nccl_device.h` and matching runtime `libnccl.so.2` |
 
 ### Build & runtime alignment
 

@@ -263,7 +263,7 @@ class PoolRuntime:
             if strict_requested():
                 raise RuntimeError(
                     f"DMUON_POOL=strict: steering extension unavailable ({exc!r}). "
-                    "Verify PyTorch 2.9-2.10 and check dmuon.get_backend_status()."
+                    "Check dmuon.get_backend_status()."
                 ) from exc
             _warn_once("ext", f"dmuon pool disabled: steering extension unavailable ({exc!r})")
         _runtimes.add(self)

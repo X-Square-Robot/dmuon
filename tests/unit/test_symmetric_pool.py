@@ -455,3 +455,34 @@ def test_pool_strict_mode_raises_on_disable(monkeypatch):
     rt.ext = None
     with pytest.raises(RuntimeError, match='DMUON_POOL=strict: missing comm'):
         rt._disable('missing comm')
+
+
+def test_group_init_attaches_pool_on_strict_mode():
+    """Regression: DedicatedParamGroup must attach the pool for DMUON_POOL=strict, not only '1'."""
+    import inspect
+    from dmuon._backends.fsdp2.group import DedicatedParamGroup
+
+    src = inspect.getsource(DedicatedParamGroup.__init__)
+    assert '"strict"' in src or "'strict'" in src
+
+
+def test_setup_validate_nccl_sdk_multiarch(tmp_path):
+    """Regression: _validate_nccl_sdk discovers Ubuntu multiarch lib/x86_64-linux-gnu/libnccl.so.2."""
+    import importlib.util
+    from pathlib import Path
+
+    setup_path = Path(__file__).resolve().parents[2] / 'setup.py'
+    spec = importlib.util.spec_from_file_location('_dmuon_setup_probe', setup_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    inc = tmp_path / 'include'
+    inc.mkdir()
+    (inc / 'nccl.h').write_text('#define NCCL_MAJOR 2\n#define NCCL_MINOR 31\n#define NCCL_PATCH 2\n')
+    (inc / 'nccl_device.h').write_text('// stub\n')
+    libdir = tmp_path / 'lib' / 'x86_64-linux-gnu'
+    libdir.mkdir(parents=True)
+    (libdir / 'libnccl.so.2').write_bytes(b'')
+
+    res = mod._validate_nccl_sdk(tmp_path)
+    assert res == (inc, libdir)

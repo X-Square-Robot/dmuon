@@ -547,7 +547,7 @@ class DedicatedParamGroup:
 
         self._pool = None
         self._pool_partial_pending = False
-        if self.device.type == "cuda" and os.environ.get("DMUON_POOL", "0") == "1":
+        if self.device.type == "cuda" and os.environ.get("DMUON_POOL", "0").strip().lower() in {"1", "strict"}:
             from dmuon._pool import maybe_attach
 
             self._pool = maybe_attach(self)
