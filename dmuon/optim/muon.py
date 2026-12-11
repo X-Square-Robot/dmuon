@@ -1412,6 +1412,14 @@ class Muon(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
+        has_pool_runtimes = bool(
+            getattr(self._comm_ctx, "_dmuon_pool_runtimes", None)
+            or getattr(self._comm_ctx, "_dmuon_pool_runtime", None) is not None
+        )
+        if has_pool_runtimes:
+            from dmuon._pool import maybe_activate as _pool_maybe_activate
+
+            _pool_maybe_activate(self._comm_ctx)
         self._profile_begin_step()
         first_step_started_at = self._first_step_progress_begin()
         use_group_prepare_prefetch = self._replicate_async
@@ -1484,6 +1492,10 @@ class Muon(Optimizer):
             self._first_step_progress_end(first_step_started_at, failed=True)
             raise
         self._first_step_progress_end(first_step_started_at)
+        if has_pool_runtimes:
+            from dmuon._pool import notify_optimizer_step
+
+            notify_optimizer_step(self._comm_ctx)
         return loss
 
     def _step_muon_and_dispatch_groups_async(self) -> None:
@@ -1672,10 +1684,78 @@ class Muon(Optimizer):
                     self._apply_tp_distributed_gram_descriptor(desc)
 
         current_stream = self._device_module.current_stream()
+
+        # Opportunistic shape-bucketed Batched Gram NS for rank-local non-TP
+        # CUDA parameters. Unbatched params (B == 1, TP, CPU/NPU, direct, or
+        # large matrices where single-matrix SYRK wins) fall through unchanged.
+        batched_param_ids: set[int] = set()
+        ns = getattr(self, "_ns", None)
+        if ns is not None and getattr(ns, "backend", None) == "gram":
+            from dmuon.optim.batched_ns import (
+                BatchedMuonExecutor,
+                batched_ns_enabled,
+                should_batch_bucket,
+            )
+
+            if batched_ns_enabled():
+                buckets: dict[tuple, list] = {}
+                for dp in dedicated_params:
+                    if dp._reduced_grad is None or id(dp) in tp_gram_param_ids:
+                        continue
+                    if dp.is_dtensor and dp.tp_group is not None:
+                        continue
+                    gt = dp._reduced_grad
+                    own = dp._owned_data
+                    if (
+                        gt.device.type != "cuda"
+                        or own is None
+                        or own.device != gt.device
+                        or gt.ndim < 1
+                        or gt.numel() == 0
+                    ):
+                        continue
+                    m0 = int(gt.shape[0])
+                    n0 = int(gt.numel() // m0)
+                    st_dtype = _muon_state_dtype(dp, gt.dtype)
+                    key = (m0, n0, gt.dtype, st_dtype, own.dtype, gt.device)
+                    buckets.setdefault(key, []).append(dp)
+
+                has_syrk = getattr(getattr(ns, "kernel", None), "value", None) in ("quack", "cute_sm80")
+                executor = getattr(self, "_batched_ns_executor", None)
+                for (m0, n0, g_dtype, st_dtype, own_dtype, dev), bucket in buckets.items():
+                    if not should_batch_bucket(m0, n0, len(bucket), has_specialized_syrk=has_syrk):
+                        continue
+                    if executor is None:
+                        executor = self._batched_ns_executor = BatchedMuonExecutor()
+                    for dp in bucket:
+                        dp._reduced_grad.record_stream(current_stream)
+                        batched_param_ids.add(id(dp))
+                    executor.step_bucket(
+                        bucket,
+                        opt_state=self.state,
+                        m0=m0,
+                        n0=n0,
+                        grad_dtype=g_dtype,
+                        state_dtype=st_dtype,
+                        owned_dtype=own_dtype,
+                        device=dev,
+                        lr=lr,
+                        mu=mu,
+                        wd=wd,
+                        nesterov=self._nesterov,
+                        coefficients=ns.coefficients,
+                        restart_iterations=ns.restart_iterations,
+                        deterministic=getattr(ns, "_explicit_deterministic", False),
+                        profile_start=self._profile_event_start,
+                        profile_end=self._profile_event_end,
+                    )
+                    self._profile_add("ns_matrix_count", len(bucket))
+                    self._profile_add("ns_input_numel", len(bucket) * m0 * n0)
+
         for dp in dedicated_params:
             if dp._reduced_grad is None:
                 continue
-            if id(dp) in tp_gram_param_ids:
+            if id(dp) in tp_gram_param_ids or id(dp) in batched_param_ids:
                 continue
 
             # TP path (All-to-All): only the TP owner runs NS on the
@@ -1935,6 +2015,13 @@ class Muon(Optimizer):
         self._assert_no_parameter_retention("Muon.zero_grad")
         self._grads_ready = False
         self._last_muon_grad_clip_stats = None
+        if (
+            getattr(self._comm_ctx, "_dmuon_pool_runtimes", None)
+            or getattr(self._comm_ctx, "_dmuon_pool_runtime", None) is not None
+        ):
+            from dmuon._pool import notify_zero_grad
+
+            notify_zero_grad(self._comm_ctx)
         for p in self._fsdp_params:
             if set_to_none:
                 p.grad = None
@@ -1957,3 +2044,5 @@ class Muon(Optimizer):
             partials = getattr(state.group, "_partial_reduce_by_param", None)
             if partials:
                 partials.clear()
+            if getattr(state.group, "_pool", None) is not None:
+                state.group._pool_partial_pending = False

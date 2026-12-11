@@ -181,6 +181,14 @@ class CopyTask:
         return self.mapping.numel if self.mapping is not None else self.source.numel()
 
     @cached_property
+    def source_1d(self):
+        return self.source.view(-1)
+
+    @cached_property
+    def destination_1d(self):
+        return self.destination.view(-1)
+
+    @cached_property
     def address_map(self):
         m = self.mapping
         if m is None:
@@ -389,7 +397,7 @@ class CopyExecutor:
             plain = [t for t in tasks if t.mapping is None and not t.add]
             if plain:
                 torch._foreach_copy_(
-                    [t.destination.view(-1) for t in plain], [t.source.view(-1) for t in plain]
+                    [t.destination_1d for t in plain], [t.source_1d for t in plain]
                 )
             for task in tasks:
                 if task.mapping is not None or task.add:

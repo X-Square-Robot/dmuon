@@ -47,6 +47,7 @@ plug-and-play, with no changes to your model.
 
 | Date | Update |
 |:---|:---|
+| **2026.12.09** | **Symmetric pool & zero-copy device communication (SM90+).** Deterministic Byte Ring parameter/gradient storage with NVLink Multicast (NVLS) and multi-node Rail-Aligned GDAKI RDMA collectives (`DMUON_POOL=1` / `DMUON_POOL=strict`). [Guide](docs/guides/symmetric-pool.md) · [Installation](docs/getting-started/installation.md#optional-symmetric-pool-device-communication-sm90) |
 | **2026.12.01** | **Ascend 950DT TileLang compute backend.** Optional upstream TileLang v0.1.15 kernels accelerate owner-local Muon, AdamW, Newton–Schulz, and gradient clipping on Ascend 950DT (`compute_backend="auto"\|"tilelang"\|"torch"`), plus opt-in `retain_unsharded_params` for gradient accumulation. [Benchmark](docs/guides/ascend-tilelang.md) · [Installation](docs/getting-started/installation.md#ascend-950dt-experimental) |
 | **2026.11.27** | **Native multi-parallelism via `OwnershipDomain`.** Combine DP, HSDP, CP, EP, PP, and TP in one `dedicate_params(domains=...)` call with built-in `grad_scale`, domain-local checkpointing (no WORLD collectives), and global/per-algorithm multi-domain gradient clipping. [Guide](https://x-square-robot.github.io/dmuon/guides/ownership-domains/) |
 | **2026.11.09** | **Matrix layouts for fused weights and MoE.** Configure QKV, per-head, and per-expert Muon updates without changing your model. Batched CUDA copies combine layout conversion and dtype casting. [Guide](https://x-square-robot.github.io/dmuon/guides/matrix-layouts/) · [Examples](examples/matrix_layouts.py) |
@@ -56,18 +57,23 @@ plug-and-play, with no changes to your model.
 
 ```bash
 git clone git@github.com:X-Square-Robot/dmuon.git && cd dmuon
-pip install -e .
+# Recommended on CUDA (requires torch & setuptools in env; builds native CUDA extensions):
+pip install -e . --no-build-isolation
 ```
 
-Optional CUDA kernels: `pip install -e ".[syrk]"` (SM80) or
-`pip install -e ".[quack]"` (SM90+).
+- **CUDA SM80 (A100/A800):** `pip install -e ".[syrk]" --no-build-isolation`
+- **CUDA SM90+ (H100/H200):** `pip install -e ".[quack]" --no-build-isolation` (auto-builds symmetric-pool device comm when NCCL ≥ 2.30.4 with `nccl_device.h` is present; requires NVSwitch/NVLS and multi-node GDAKI RDMA)
+- **Ascend 950DT (experimental):** activate CANN, then `DMUON_BUILD_CUDA=0 pip install -e . --no-build-isolation` (optionally build upstream TileLang v0.1.15 with `USE_ASCEND=ON USE_CUDA=OFF` for `compute_backend="auto"|"tilelang"|"torch"`)
+- **Pure Python / CPU:** `pip install -e .` (skips native extensions and uses PyTorch fallbacks)
 
-**Ascend NPU (experimental):** activate CANN, then run
-`DMUON_BUILD_FAST_CLIP=0 pip install -e . --no-build-isolation`. Import `torch_npu`
-and use an `"npu"` device mesh with the `hccl` backend and the same public API.
-On 950DT, optionally build upstream TileLang v0.1.15 (`USE_ASCEND=ON USE_CUDA=OFF`)
-to accelerate owner-local optimizer kernels (`compute_backend="auto"|"tilelang"|"torch"`).
-See the [installation guide](docs/getting-started/installation.md#ascend-950dt-experimental),
+Verify installed backends and native extensions on any platform:
+
+```bash
+python -c "import dmuon, pprint; pprint.pprint(dmuon.get_backend_status())"
+```
+
+See the [installation guide](docs/getting-started/installation.md),
+[symmetric pool guide](docs/guides/symmetric-pool.md),
 [950DT benchmark](docs/guides/ascend-tilelang.md), and [API reference](docs/reference/api.md#muon).
 
 ## 3-Line Integration

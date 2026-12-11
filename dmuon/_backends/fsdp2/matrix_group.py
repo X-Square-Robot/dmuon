@@ -108,6 +108,7 @@ class MatrixParamGroup:
         self.buffers = {}
         self.packed_buffers = {}
         self.copy_in = {}
+        self._copy_in_task_cache = {}
         self.broadcast_runs = []
         self.copy_executor = CopyExecutor(
             device=device,
@@ -167,13 +168,35 @@ class MatrixParamGroup:
                     alloc_storage(packed)
 
     def copy_in_tasks(self, local_shard_rank):
-        return [
-            CopyTask(unit._owned_data, destination)
-            for by_owner in self.copy_in.values()
-            for owner, (destinations, units) in by_owner.items()
-            if owner[0] == local_shard_rank
-            for unit, destination in zip(units, destinations)
-        ]
+        cached = self._copy_in_task_cache.get(local_shard_rank)
+        if cached is not None:
+            units, sources, meta, tasks = cached
+            if all(
+                u._owned_data is s and (s.data_ptr(), s.shape, s.stride(), s.dtype) == m
+                for u, s, m in zip(units, sources, meta)
+            ):
+                return tasks
+        units = []
+        sources = []
+        meta = []
+        tasks = []
+        for by_owner in self.copy_in.values():
+            for owner, (destinations, ulist) in by_owner.items():
+                if owner[0] == local_shard_rank:
+                    for unit, destination in zip(ulist, destinations):
+                        src = unit._owned_data
+                        units.append(unit)
+                        sources.append(src)
+                        meta.append((src.data_ptr(), src.shape, src.stride(), src.dtype))
+                        tasks.append(CopyTask(src, destination))
+        tasks_tuple = tuple(tasks)
+        self._copy_in_task_cache[local_shard_rank] = (
+            tuple(units),
+            tuple(sources),
+            tuple(meta),
+            tasks_tuple,
+        )
+        return tasks_tuple
 
     def broadcast(self, dp_group, global_owner_ranks, device):
         if self.broadcast_runs:
@@ -212,7 +235,7 @@ class MatrixParamGroup:
             with _storage_write(buffer):
                 free_storage(buffer)
 
-    def split_gradients(self):
+    def split_gradients(self, destinations=None):
         """Borrow contiguous slices or copy directly to final reduction inputs.
 
         Called on reduce_stream after its compute-stream dependency. Source
@@ -236,7 +259,11 @@ class MatrixParamGroup:
                 view = mapping.native_view(gradient)
                 can_borrow = view is not None and view.is_contiguous() and view.dtype == dtype
                 old = unit._layout_grad
-                if old is None and can_borrow:
+                destination = destinations.get(id(unit)) if destinations is not None else None
+                if old is None and destination is not None:
+                    unit._layout_grad = destination
+                    tasks.append(CopyTask(gradient, destination, mapping))
+                elif old is None and can_borrow:
                     unit._layout_grad = view.view(spec.shape).detach()
                 else:
                     if old is None:
