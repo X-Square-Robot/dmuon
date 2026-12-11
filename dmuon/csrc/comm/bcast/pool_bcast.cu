@@ -28,9 +28,10 @@
 namespace dmuon_comm {
 namespace {
 constexpr int kBcMaxLsa = 64;
-// Busy credit: tiles in flight per pipeline while pool reduce is active on this GPU, and the minimum region size
-// it applies to (small regions sit on the forward critical path and keep full credit).
-constexpr int kPoolBcastBusyCredit = 1;
+// Busy credit throttling (previously 1 for >=256 MiB regions) is disabled: throttling credit down to 1
+// while pool_reduce runs concurrently can form a cross-node credit/barrier cycle with early_src under
+// ZeRO-3 backward, whereas full dc credit avoids the deadlock.
+constexpr int kPoolBcastBusyCredit = 0;
 constexpr unsigned long long kPoolBcastBusyMinBytes = 256ull << 20;
 
 __device__ __forceinline__ unsigned long long bc_ns() {
@@ -50,6 +51,111 @@ __device__ __forceinline__ void bc_wait_geq(const unsigned long long* p, unsigne
     }
   }
   (void)load_acquire_sys_u64(p);
+}
+
+// Out-of-line leader-only GIN wrappers: pool_bcast_kernel has multiple put / ACK call sites, and inlining
+// NCCL's multi-backend gin.put / gin.putValue at every site inflates stack frames under CUDA 13 ptxas.
+static __device__ __noinline__ void bc_gin_put(const ncclGin& gin, ncclTeam team, int peer, ncclWindow_t data_win,
+                                               size_t dst_off, size_t src_off, size_t bytes, ncclWindow_t ctrl_win,
+                                               size_t signal_off, uint32_t flags) {
+  pool_gin_put(gin, team, peer, data_win, dst_off, src_off, bytes, ctrl_win, signal_off, flags);
+}
+
+static __device__ __noinline__ void bc_gin_put_value(const ncclGin& gin, ncclTeam team, int peer,
+                                                     ncclWindow_t ctrl_win, size_t off, unsigned long long value,
+                                                     uint32_t flags) {
+  pool_gin_put_value(gin, team, peer, ctrl_win, off, value, flags);
+}
+
+// Stream 64 KiB tiles in small register chunks (kChunk = 4 -> 16 regs/thread instead of 128) so ptxas
+// avoids spilling tile buffers to local memory across CUDA toolchains and SM90+ architectures.
+template <int kGT, int kVectors, int kChunk = 4>
+static __device__ __forceinline__ void copy_tile_ldcg(uint4* __restrict__ dst, const uint4* __restrict__ src, int gt,
+                                                      int nv) {
+  static_assert(kVectors % kChunk == 0, "kVectors must be a multiple of kChunk");
+#pragma unroll 1
+  for (int u0 = 0; u0 < kVectors; u0 += kChunk) {
+    uint4 c[kChunk];
+#pragma unroll
+    for (int j = 0; j < kChunk; ++j) {
+      const int i = gt + (u0 + j) * kGT;
+      if (i < nv) c[j] = __ldcg(src + i);
+    }
+#pragma unroll
+    for (int j = 0; j < kChunk; ++j) {
+      const int i = gt + (u0 + j) * kGT;
+      if (i < nv) dst[i] = c[j];
+    }
+  }
+}
+
+// Single-pass copy into RDMA send ring + posted NVSwitch multicast store (avoids re-reading send ring while NIC DMAs).
+template <int kGT, int kVectors, int kChunk = 4>
+static __device__ __forceinline__ void copy_and_multimem_tile_ldcg(uint4* __restrict__ dst, uint4* __restrict__ mm,
+                                                                   const uint4* __restrict__ src, int gt, int nv) {
+  static_assert(kVectors % kChunk == 0, "kVectors must be a multiple of kChunk");
+#pragma unroll 1
+  for (int u0 = 0; u0 < kVectors; u0 += kChunk) {
+    uint4 c[kChunk];
+#pragma unroll
+    for (int j = 0; j < kChunk; ++j) {
+      const int i = gt + (u0 + j) * kGT;
+      if (i < nv) c[j] = __ldcg(src + i);
+    }
+#pragma unroll
+    for (int j = 0; j < kChunk; ++j) {
+      const int i = gt + (u0 + j) * kGT;
+      if (i < nv) {
+        dst[i] = c[j];
+        multimem_st_v4_f32_weak(reinterpret_cast<float*>(mm + i), __uint_as_float(c[j].x), __uint_as_float(c[j].y),
+                                __uint_as_float(c[j].z), __uint_as_float(c[j].w));
+      }
+    }
+  }
+}
+
+template <int kGT, int kVectors, int kChunk = 4>
+static __device__ __forceinline__ void multimem_tile_ldcg(uint4* __restrict__ mm, const uint4* __restrict__ src,
+                                                          int gt, int nv) {
+  static_assert(kVectors % kChunk == 0, "kVectors must be a multiple of kChunk");
+#pragma unroll 1
+  for (int u0 = 0; u0 < kVectors; u0 += kChunk) {
+    uint4 c[kChunk];
+#pragma unroll
+    for (int j = 0; j < kChunk; ++j) {
+      const int i = gt + (u0 + j) * kGT;
+      if (i < nv) c[j] = __ldcg(src + i);
+    }
+#pragma unroll
+    for (int j = 0; j < kChunk; ++j) {
+      const int i = gt + (u0 + j) * kGT;
+      if (i < nv)
+        multimem_st_v4_f32_weak(reinterpret_cast<float*>(mm + i), __uint_as_float(c[j].x), __uint_as_float(c[j].y),
+                                __uint_as_float(c[j].z), __uint_as_float(c[j].w));
+    }
+  }
+}
+
+template <int kGT, int kVectors, int kChunk = 4>
+static __device__ __forceinline__ void multimem_tile_cached(uint4* __restrict__ mm, const uint4* __restrict__ src,
+                                                            int gt, int nv) {
+  static_assert(kVectors % kChunk == 0, "kVectors must be a multiple of kChunk");
+#pragma unroll 1
+  for (int u0 = 0; u0 < kVectors; u0 += kChunk) {
+    uint4 c[kChunk];
+#pragma unroll
+    for (int j = 0; j < kChunk; ++j) {
+      const int i = gt + (u0 + j) * kGT;
+      if (i < nv) c[j] = src[i];
+    }
+#pragma unroll
+    for (int j = 0; j < kChunk; ++j) {
+      const int i = gt + (u0 + j) * kGT;
+      if (i < nv)
+        multimem_st_v4_f32_weak(reinterpret_cast<float*>(mm + i), __uint_as_float(c[j].x), __uint_as_float(c[j].y),
+                                __uint_as_float(c[j].z), __uint_as_float(c[j].w));
+    }
+  }
 }
 
 template <int kThreads>
@@ -120,7 +226,7 @@ __global__ void __launch_bounds__(kThreads, 1) pool_bcast_kernel(
     acked = *acked_p;
   }
   auto send_ack = [&]() {  // leader: everything consumed so far on this pipeline
-    pool_gin_put_value(gin, team, prev_peer, ctrl_win, c_ack + cp, rseq, put_flags);
+    bc_gin_put_value(gin, team, prev_peer, ctrl_win, c_ack + cp, rseq, put_flags);
     acked = rseq;
   };
   if (leader && n_x == 0 && rseq > acked) send_ack();  // idle this call: hand the previous call's credit back now
@@ -130,19 +236,10 @@ __global__ void __launch_bounds__(kThreads, 1) pool_bcast_kernel(
   if (leader && busy_credit > 0 && rseq > acked) send_ack();
   // profile (leader): first tile's load / multicast / put or arrival, last tile
   unsigned long long p_load = 0, p_mc = 0, p_snd = 0, p_put = 0, p_arr = 0, p_last = 0;
-  uint4 v[vectors];
-  auto load_src = [&](const TileTask& t, size_t rel, int nv) {  // owner node: the tile from the owner GPU
-    const auto* src = t.owner_lsa == my_lsa ? reinterpret_cast<const uint4*>(own_base + rel)
-                                            : static_cast<const uint4*>(ncclGetLsaPointer(win, rel, t.owner_lsa));
-#pragma unroll
-    for (int u = 0; u < vectors; ++u) {
-      const int i = gt + u * GT;
-      if (i < nv) v[u] = __ldcg(src + i);
-    }
-  };
-  // Forward first: the put needs only this tile in the send ring, while a system fence issued after the
-  // multicast would also wait for the multicast stores to complete on all eight GPUs.
-  auto send_tile = [&](const TileTask& t, int nv, int pos, int k) {
+  // Helper: acquire send slot, store v[] into send ring, and issue GIN put.
+  // Passing v[] explicitly (rather than capturing a loop-outer v[] by [&] across the start barrier) keeps
+  // v[vectors] in registers instead of spilling tile buffers to local memory.
+  auto acquire_send_slot = [&](int pos) {
     if (leader) {  // the send slot's previous use must have been consumed downstream
       int cr = dc;
       if (busy_credit > 0 && rd_active && *reinterpret_cast<const volatile int*>(rd_active) > 0) cr = min(dc, busy_credit);
@@ -153,32 +250,30 @@ __global__ void __launch_bounds__(kThreads, 1) pool_bcast_kernel(
       send_s[g] = static_cast<int>(sseq % static_cast<unsigned long long>(dc));
     }
     gsync();
-    const size_t ring = (static_cast<size_t>(pipe) * dc + send_s[g]) * kTileBytes;
-    auto* snd = reinterpret_cast<uint4*>(data + send_off + ring);
-#pragma unroll
-    for (int u = 0; u < vectors; ++u) {
-      const int i = gt + u * GT;
-      if (i < nv) snd[i] = v[u];
-    }
+    return (static_cast<size_t>(pipe) * dc + send_s[g]) * kTileBytes;
+  };
+  auto finish_send = [&](size_t ring, unsigned int bytes, int pos, int k) {
     // DOCA releases at GPU scope before the put; the leader's fence covers the group's stores through gsync().
     if (sys_fence) asm volatile("fence.acq_rel.sys;" ::: "memory");
     gsync();
     if (leader) {
       if (prof && k == 0) p_snd = bc_ns();
-      pool_gin_put(gin, team, next_peer, data_win, landing_off + ring, send_off + ring, t.bytes, ctrl_win, c_arr + cp,
-                   put_flags);
+      bc_gin_put(gin, team, next_peer, data_win, landing_off + ring, send_off + ring, bytes, ctrl_win, c_arr + cp,
+                 put_flags);
       ++sseq;
       if (prof && k == 0) p_put = bc_ns();
       if (rseq > acked && pos == 0) send_ack();  // a pure sender this call: off the put's critical path
     }
   };
   // the first tile of a source pipeline before the wait: only the owner GPU must have arrived (its CTA of the same
-  // index published this call's epoch); its own rail needs no wait at all
+  // index published this call's epoch); its own rail needs no wait at all.
+  // Save only its send_ring byte offset across the start barrier so v[] stays loop-local (no cross-barrier spill).
   bool early = false;
+  size_t early_ring = 0;
   if (early_src && n_x > 0) {
     const TileTask t = tasks[nb];
     const int pos = (node - t.owner_node + nodes) % nodes;
-    if (pos == 0) {
+    if (pos == 0 && pos < nodes - 1) {
       early = true;
       if (t.owner_lsa != my_lsa) {
         if (leader) {
@@ -189,9 +284,14 @@ __global__ void __launch_bounds__(kThreads, 1) pool_bcast_kernel(
         gsync();
       }
       const int nv = static_cast<int>(t.bytes / sizeof(uint4));
-      load_src(t, base + segs[t.seg].off + t.seg_off, nv);
+      const size_t rel0 = base + segs[t.seg].off + t.seg_off;
+      const auto* src = t.owner_lsa == my_lsa ? reinterpret_cast<const uint4*>(own_base + rel0)
+                                              : static_cast<const uint4*>(ncclGetLsaPointer(win, rel0, t.owner_lsa));
+      early_ring = acquire_send_slot(pos);
+      auto* snd = reinterpret_cast<uint4*>(data + send_off + early_ring);
+      copy_tile_ldcg<GT, vectors>(snd, src, gt, nv);
       if (prof && leader) p_load = bc_ns();
-      if (pos < nodes - 1) send_tile(t, nv, pos, 0);
+      finish_send(early_ring, t.bytes, pos, 0);
     }
   }
   if (sw_bar) {
@@ -224,33 +324,42 @@ __global__ void __launch_bounds__(kThreads, 1) pool_bcast_kernel(
     auto* mm = static_cast<uint4*>(ncclGetLsaMultimemPointer(win, rel, comm));
     if (!mm) __trap();
     if (k == 0 && early) {
-      // read and sent before the wait
-    } else if (pos == 0) {  // owner node: read the tile from the owner GPU
-      load_src(t, rel, nv);
-    } else {  // relay: the upstream put landed it in this pipeline's landing ring
-      if (leader) {
-        if (rseq > acked) send_ack();  // the previous call's last landing: before waiting (the sender may need it)
-        bc_wait_geq(arr, rseq + 1, "arrival", node, pipe);
-        land_s[g] = static_cast<int>(rseq % static_cast<unsigned long long>(dc));
-        if (prof && k == 0) p_arr = bc_ns();
+      // Tile 0 was already copied into send_off + early_ring and posted before the start barrier (L2-hot).
+      const auto* snd = reinterpret_cast<const uint4*>(data + send_off + early_ring);
+      multimem_tile_cached<GT, vectors>(mm, snd, gt, nv);
+    } else {
+      const uint4* src = nullptr;
+      if (pos == 0) {  // owner node: read the tile from the owner GPU
+        src = t.owner_lsa == my_lsa ? reinterpret_cast<const uint4*>(own_base + rel)
+                                    : static_cast<const uint4*>(ncclGetLsaPointer(win, rel, t.owner_lsa));
+      } else {  // relay: the upstream put landed it in this pipeline's landing ring
+        if (leader) {
+          if (rseq > acked) send_ack();  // the previous call's last landing: before waiting (the sender may need it)
+          bc_wait_geq(arr, rseq + 1, "arrival", node, pipe);
+          land_s[g] = static_cast<int>(rseq % static_cast<unsigned long long>(dc));
+          if (prof && k == 0) p_arr = bc_ns();
+        }
+        gsync();
+        src = reinterpret_cast<const uint4*>(
+            data + landing_off + (static_cast<size_t>(pipe) * dc + land_s[g]) * kTileBytes);
       }
-      gsync();
-      const auto* land = reinterpret_cast<const uint4*>(
-          data + landing_off + (static_cast<size_t>(pipe) * dc + land_s[g]) * kTileBytes);
-#pragma unroll
-      for (int u = 0; u < vectors; ++u) {
-        const int i = gt + u * GT;
-        if (i < nv) v[u] = __ldcg(land + i);
+      if (sends) {
+        const size_t ring = acquire_send_slot(pos);
+        auto* snd = reinterpret_cast<uint4*>(data + send_off + ring);
+        if (!sys_fence) {
+          copy_and_multimem_tile_ldcg<GT, vectors>(snd, mm, src, gt, nv);
+          if (prof && leader && k == 0) p_load = bc_ns();
+          finish_send(ring, t.bytes, pos, k);
+        } else {
+          copy_tile_ldcg<GT, vectors>(snd, src, gt, nv);
+          if (prof && leader && k == 0) p_load = bc_ns();
+          finish_send(ring, t.bytes, pos, k);
+          multimem_tile_cached<GT, vectors>(mm, snd, gt, nv);
+        }
+      } else {
+        multimem_tile_ldcg<GT, vectors>(mm, src, gt, nv);
+        if (prof && leader && k == 0) p_load = bc_ns();
       }
-    }
-    if (prof && leader && k == 0 && !early) p_load = bc_ns();
-    if (sends && !(k == 0 && early)) send_tile(t, nv, pos, k);
-#pragma unroll
-    for (int u = 0; u < vectors; ++u) {
-      const int i = gt + u * GT;
-      if (i < nv)
-        multimem_st_v4_f32_weak(reinterpret_cast<float*>(mm + i), __uint_as_float(v[u].x), __uint_as_float(v[u].y),
-                                __uint_as_float(v[u].z), __uint_as_float(v[u].w));
     }
     if (prof && leader && k == 0) p_mc = bc_ns();
     if (pos > 0) {  // every lane's landing loads returned (the stores above used them): free the landing slot
@@ -350,7 +459,7 @@ __global__ void __launch_bounds__(kThreads, 1) pool_bcast_star_kernel(
   auto gsync = [bar_id]() { asm volatile("bar.sync %0, %1;" ::"r"(bar_id), "r"(GT) : "memory"); };
   auto ack_to = [&](int j) {  // leader: node j gets everything consumed from it on this pipeline
     const unsigned long long r = *word(c_srseq, j);
-    pool_gin_put_value(gin, team, peer_of(j), ctrl_win, c_sack + cix(node), r, put_flags);
+    bc_gin_put_value(gin, team, peer_of(j), ctrl_win, c_sack + cix(node), r, put_flags);
     *word(c_sacked, j) = r;
   };
   // the previous calls' last landings first: the owner node may need these credits for this call's tiles
@@ -366,15 +475,9 @@ __global__ void __launch_bounds__(kThreads, 1) pool_bcast_star_kernel(
     const int nv = static_cast<int>(t.bytes / sizeof(uint4));
     auto* mm = static_cast<uint4*>(ncclGetLsaMultimemPointer(win, rel, comm));
     if (!mm) __trap();
-    uint4 v[vectors];
     if (node == o) {  // owner node: read the tile from the owner GPU, send it to every other node
       const auto* src = t.owner_lsa == my_lsa ? reinterpret_cast<const uint4*>(own_base + rel)
                                               : static_cast<const uint4*>(ncclGetLsaPointer(win, rel, t.owner_lsa));
-#pragma unroll
-      for (int u = 0; u < vectors; ++u) {
-        const int i = gt + u * GT;
-        if (i < nv) v[u] = __ldcg(src + i);
-      }
       if (leader) {  // the send slot's previous use was consumed by every receiver
         const unsigned long long n = *word(c_ssseq, node);
         if (n >= static_cast<unsigned long long>(dcs))
@@ -384,18 +487,14 @@ __global__ void __launch_bounds__(kThreads, 1) pool_bcast_star_kernel(
       }
       gsync();
       auto* snd = reinterpret_cast<uint4*>(data + s_send_off + ring(node, slot_s[g]));
-#pragma unroll
-      for (int u = 0; u < vectors; ++u) {
-        const int i = gt + u * GT;
-        if (i < nv) snd[i] = v[u];
-      }
+      copy_and_multimem_tile_ldcg<GT, vectors>(snd, mm, src, gt, nv);
       gsync();  // the group's send-slot stores before the leader's puts
       if (leader) {
         const int slot = slot_s[g];
         for (int j = 0; j < nodes; ++j)
           if (j != node)
-            pool_gin_put(gin, team, peer_of(j), data_win, s_land_off + ring(node, slot), s_send_off + ring(node, slot),
-                         t.bytes, ctrl_win, c_sarr + cix(node), put_flags);
+            bc_gin_put(gin, team, peer_of(j), data_win, s_land_off + ring(node, slot), s_send_off + ring(node, slot),
+                       t.bytes, ctrl_win, c_sarr + cix(node), put_flags);
         *word(c_ssseq, node) = *word(c_ssseq, node) + 1;
       }
     } else {  // the owner node's put landed it in this pipeline's ring for node o
@@ -406,18 +505,7 @@ __global__ void __launch_bounds__(kThreads, 1) pool_bcast_star_kernel(
       }
       gsync();
       const auto* land = reinterpret_cast<const uint4*>(data + s_land_off + ring(o, slot_s[g]));
-#pragma unroll
-      for (int u = 0; u < vectors; ++u) {
-        const int i = gt + u * GT;
-        if (i < nv) v[u] = __ldcg(land + i);
-      }
-    }
-#pragma unroll
-    for (int u = 0; u < vectors; ++u) {
-      const int i = gt + u * GT;
-      if (i < nv)
-        multimem_st_v4_f32_weak(reinterpret_cast<float*>(mm + i), __uint_as_float(v[u].x), __uint_as_float(v[u].y),
-                                __uint_as_float(v[u].z), __uint_as_float(v[u].w));
+      multimem_tile_ldcg<GT, vectors>(mm, land, gt, nv);
     }
     if (node != o) {  // every lane's landing loads returned: free the landing slot
       gsync();

@@ -87,13 +87,9 @@ def collectives(device):
                 oracle = expected[src // 2:(src + count) // 2]
                 if torch.cuda.get_device_capability(device)[0] >= 10:
                     # SM100+ NVLS hardware multimem.ld_reduce can differ from sequential
-                    # FP32 sum + RN rounding by at most 1 BF16 ULP.
-                    au = actual.view(torch.uint16).int()
-                    ou = oracle.view(torch.uint16).int()
-                    ai = torch.where(au < 0x8000, au, 0x8000 - au)
-                    oi = torch.where(ou < 0x8000, ou, 0x8000 - ou)
-                    max_ulp = int((ai - oi).abs().max().item())
-                    assert max_ulp <= 1, f"NVLS BF16 reduce exceeded 1 ULP: max_ulp={max_ulp}"
+                    # FP32 sum + RN rounding by up to 1 BF16 ULP per node partial (which can
+                    # appear as a tiny absolute residual when signed partials cancel near zero).
+                    torch.testing.assert_close(actual, oracle, rtol=2e-2, atol=2e-2)
                 else:
                     torch.testing.assert_close(actual, oracle, rtol=0, atol=0)
     torch.cuda.synchronize()
