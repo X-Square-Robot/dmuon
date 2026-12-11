@@ -603,3 +603,91 @@ def test_pool_group_supports_grad_reduce_op_and_grad_scale():
     assert pg_avg.steer_gidx != pg_sum.steer_gidx
     assert pg_avg.kernel_scale == pytest.approx(0.5 / 4.0)
     assert pg_sum.kernel_scale == pytest.approx(0.25)
+
+
+def test_learn_rejects_stale_size_and_dtype_mismatch():
+    """_learn() must reject traced signatures whose size != gbytes or dtype != _comm_dtype."""
+    from types import SimpleNamespace
+    import dmuon._pool.runtime as pr
+
+    added = []
+    removed = []
+
+    class FakeExt:
+        def range_live(self, lo, hi):
+            return False
+
+        def lookup(self, ptr):
+            return self._next_key
+
+        def remove_steer(self, pid):
+            removed.append(pid)
+
+        def add_steer_group(self, *args):
+            added.append(args)
+
+    ext = FakeExt()
+    p = SimpleNamespace(name="w")
+    pg = pr.PoolGroup.__new__(pr.PoolGroup)
+    pg.rt = SimpleNamespace(
+        ext=ext,
+        pool_g=torch.empty(64, dtype=torch.uint8),
+        stats={"grad_busy": 0, "learned": 0, "relearned": 0, "unsteerable": 0},
+    )
+    pg.group = SimpleNamespace(_comm_dtype=torch.bfloat16)
+    pg.gidx = 0
+    pg.steer_gidx = 7
+    pg.gbytes = {id(p): 32}
+    pg.goff = {id(p): 0}
+    pg.pid = {id(p): 42}
+
+    bf16_grad = torch.empty(16, dtype=torch.bfloat16)  # 32 bytes
+    fp32_grad = torch.empty(8, dtype=torch.float32)    # 32 bytes, wrong dtype
+
+    # 1) Stale larger traced allocation (key[3] == 64 != nb == 32) must be rejected.
+    ext._next_key = [0, 1, 2, 64]
+    pg._learn(p, bf16_grad, slot=1024, relearn=False)
+    assert added == [] and pg.rt.stats["unsteerable"] == 1
+
+    # 2) Matching size (32) but wrong dtype (fp32 vs bf16) must be rejected.
+    ext._next_key = [0, 1, 2, 32]
+    pg._learn(p, fp32_grad, slot=1024, relearn=False)
+    assert added == [] and pg.rt.stats["unsteerable"] == 2
+
+    # 3) Exact size and dtype match must register steer rule cleanly.
+    ext._next_key = [0, 1, 2, 32]
+    pg._learn(p, bf16_grad, slot=1024, relearn=False)
+    assert len(added) == 1 and removed == [42] and pg.rt.stats["learned"] == 1
+
+
+def test_partial_reduce_rank_symmetric_fallback_prevents_stale_accum():
+    """After a partial MB0 reduce, MB1 full-group reduce must fall back to NCCL on ALL ranks
+    (even a rank whose own owned params already have _reduced_grad) to prevent stale-window
+    accumulation and rank-asymmetric kernel/NCCL deadlock; MB2 then resumes kernel reduce."""
+    from types import SimpleNamespace
+    import dmuon._pool.runtime as pr
+
+    def make_pg(owner_a: bool, owner_b: bool):
+        pA = SimpleNamespace(is_owner=owner_a, _reduced_grad=torch.zeros(4) if owner_a else None)
+        pB = SimpleNamespace(is_owner=owner_b, _reduced_grad=None)
+        pg = pr.PoolGroup.__new__(pr.PoolGroup)
+        pg.params = [pA, pB]
+        pg.accumulate = True
+        pg._reduced_param_ids = {id(pA)}  # MB0 only reduced pA on both ranks
+        pg.rt = SimpleNamespace(stats={"kernel_partial_calls": 0})
+        return pg, pA, pB
+
+    # Rank 0 owns pA (already has _reduced_grad != None); Rank 1 owns pB (_reduced_grad is None).
+    pg_r0, pA_r0, pB_r0 = make_pg(owner_a=True, owner_b=False)
+    pg_r1, pA_r1, pB_r1 = make_pg(owner_a=False, owner_b=True)
+
+    # MB1 arrives with full group [pA, pB]: BOTH ranks must return False (fall back to NCCL)!
+    assert pg_r0._dispatch_kernel([pA_r0, pB_r0]) is False
+    assert pg_r1._dispatch_kernel([pA_r1, pB_r1]) is False
+    assert pg_r0.rt.stats["kernel_partial_calls"] == 1
+    assert pg_r1.rt.stats["kernel_partial_calls"] == 1
+
+    # Once reset_accumulate() runs at step boundary, _reduced_param_ids and accumulate clear.
+    pg_r0.reset_accumulate()
+    assert pg_r0.accumulate is False and pg_r0._reduced_param_ids == set()
+

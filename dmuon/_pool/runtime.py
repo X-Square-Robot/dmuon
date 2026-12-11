@@ -89,7 +89,7 @@ def notify_zero_grad() -> None:
     """Called from ``Muon.zero_grad``: the next reduce of every group starts a fresh owner result."""
     for rt in list(_runtimes):
         for g in rt.groups:
-            g.accumulate = False
+            g.reset_accumulate()
 
 
 def _warn_once(key: str, msg: str) -> None:
@@ -351,7 +351,7 @@ class PoolRuntime:
 
     def on_optimizer_step(self) -> None:
         for g in self.groups:
-            g.accumulate = False
+            g.reset_accumulate()
         if self.verbose and self.state == ACTIVE and self._rank0():
             logger.warning("dmuon pool step: %s", self.summary())
 
@@ -714,7 +714,12 @@ class PoolGroup:
         self.bc_region: Optional[int] = None
         self.p_start = 0
         self.accumulate = False
+        self._reduced_param_ids: set[int] = set()
         self.mb_reset()
+
+    def reset_accumulate(self) -> None:
+        self.accumulate = False
+        self._reduced_param_ids.clear()
 
     def mb_reset(self) -> None:
         self.g_used = False
@@ -865,7 +870,7 @@ class PoolGroup:
             return
         key = self._signature(grad)
         pid = self.pid[id(p)]
-        if key:
+        if key and int(key[3]) == nb and grad.dtype == self.group._comm_dtype:
             rt.ext.remove_steer(pid)
             rt.ext.add_steer_group(*key, getattr(self, "steer_gidx", self.gidx), self.goff[id(p)], pid, rt.pool_g)
             rt.stats["relearned" if relearn else "learned"] += 1
@@ -909,7 +914,7 @@ class PoolGroup:
             grad = self._grads[id(p)]
             gid = id(p)
             slot = (rt.ptr_g + self.g_start + self.goff[gid]) if (have_slot and gid in self.goff) else None
-            if slot is not None and grad.data_ptr() == slot:
+            if slot is not None and grad.data_ptr() == slot and grad.dtype == group._comm_dtype and grad.is_contiguous():
                 hits += 1
                 steered.append(grad)
                 inp = rt.g_view(self.g_start + self.goff[gid], self.gbytes[gid], grad.dtype, grad.shape)
@@ -964,6 +969,7 @@ class PoolGroup:
         rt.stats["reduced_params"] += len(items)
         rt.stats["slot_hits"] += hits
         rt.stats["slot_misses"] += len(items) - hits
+        self._reduced_param_ids.update(id(p) for p, _ in items)
         self.accumulate = True
         return True
 
@@ -971,6 +977,14 @@ class PoolGroup:
         """Zero-copy reduce of the whole group (kernel transport). False → the NCCL path handles this call."""
         rt = self.rt
         if len(normal_work) != len(self.params):
+            rt.stats["kernel_partial_calls"] += 1
+            return False
+        # Rank-symmetric guard: if an earlier microbatch in this step only reduced a
+        # subset of params, the remaining params' output windows still hold stale
+        # bytes from the previous step. Fall back to NCCL on ALL ranks until every
+        # param in the group has been reduced at least once this step (avoiding both
+        # stale-window accumulation and rank-asymmetric kernel/NCCL deadlock).
+        if self.accumulate and len(self._reduced_param_ids) != len(self.params):
             rt.stats["kernel_partial_calls"] += 1
             return False
         dtype = self.group._comm_dtype
@@ -1014,6 +1028,7 @@ class PoolGroup:
                     rt.stats["kernel_acc_without_grad"] += 1
                 gid = id(p)
                 p._reduced_grad = rt.window_view(self.woff[gid], self.gbytes[gid], dtype, p._orig_size)
+        self._reduced_param_ids.update(id(p) for p in normal_work)
         self.accumulate = True
         rt.stats["kernel_calls"] += 1
         rt.stats["reduced_params"] += len(normal_work)
