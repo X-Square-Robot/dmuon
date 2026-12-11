@@ -78,16 +78,18 @@ def before_optimizer_step() -> None:
         rt.maybe_activate()
 
 
-def notify_optimizer_step() -> None:
+def notify_optimizer_step(comm_ctx=None) -> None:
     """Called at the end of ``Muon.step``."""
     _optimizer_steps[0] += 1
-    for rt in list(_runtimes):
+    targets = runtimes_of(comm_ctx) if comm_ctx is not None else list(_runtimes)
+    for rt in targets:
         rt.on_optimizer_step()
 
 
-def notify_zero_grad() -> None:
+def notify_zero_grad(comm_ctx=None) -> None:
     """Called from ``Muon.zero_grad``: the next reduce of every group starts a fresh owner result."""
-    for rt in list(_runtimes):
+    targets = runtimes_of(comm_ctx) if comm_ctx is not None else list(_runtimes)
+    for rt in targets:
         for g in rt.groups:
             g.reset_accumulate()
 
@@ -137,11 +139,13 @@ def runtimes_of(comm_ctx) -> tuple["PoolRuntime", ...]:
 def on_forward_hook(comm_ctx) -> None:
     """Coordinate lazy activation and single-shot microbatch reset across all runtimes on ``comm_ctx``."""
     rts = runtimes_of(comm_ctx)
-    if not rts or torch.cuda.is_current_stream_capturing():
+    if not rts or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
         return
     for rt in rts:
         if rt.state == READY:
             rt._activate()
+    if not torch.is_grad_enabled():
+        return
     if any(rt.need_begin for rt in rts):
         ext_begun = False
         for rt in rts:
@@ -586,7 +590,22 @@ class PoolRuntime:
                 )
             _warn_once("kernel-ext", f"dmuon pool: dmuon._comm_cuda unavailable on some rank ({reason}); NCCL transport")
             return False
-        self.comm = dc.create_context(group=self.comm_group, lsa_size=0)
+        ctx_err = None
+        try:
+            self.comm = dc.create_context(group=self.comm_group, lsa_size=0)
+        except Exception as exc:  # noqa: BLE001
+            ctx_err = repr(exc)
+            self.comm = None
+        ctx_flag = torch.tensor([0 if ctx_err else 1], device=self.device, dtype=torch.int32)
+        dist.all_reduce(ctx_flag, op=dist.ReduceOp.MIN, group=self.comm_group)
+        if not int(ctx_flag.item()):
+            self.comm = None
+            if strict_requested():
+                raise RuntimeError(
+                    f"DMUON_POOL=strict: failed to initialize device comm context ({ctx_err})"
+                )
+            _warn_once("comm-ctx", f"dmuon pool: device comm context unavailable ({ctx_err}); NCCL transport")
+            return False
         return True
 
     def range_free(self, lo: int, hi: int) -> bool:
@@ -603,7 +622,7 @@ class PoolRuntime:
         """Window-local byte ranges inside this runtime's pool_g of steered tensors that are still alive."""
         live = self.ext.live_ranges()
         p_lo = self.ptr_g
-        p_hi = p_lo + (self.pool_g.nbytes() if self.pool_g is not None else 0)
+        p_hi = p_lo + (int(self.pool_g.nbytes) if self.pool_g is not None else 0)
         out: list[tuple[int, int]] = []
         for i in range(0, len(live), 2):
             a, n = live[i], live[i + 1]
@@ -715,11 +734,13 @@ class PoolGroup:
         self.p_start = 0
         self.accumulate = False
         self._reduced_param_ids: set[int] = set()
+        self._native_reduce_this_step: bool = False
         self.mb_reset()
 
     def reset_accumulate(self) -> None:
         self.accumulate = False
         self._reduced_param_ids.clear()
+        self._native_reduce_this_step = False
 
     def mb_reset(self) -> None:
         self.g_used = False
@@ -727,7 +748,7 @@ class PoolGroup:
 
     # ---- forward ---------------------------------------------------------------------------------
     def mark_layer(self) -> None:
-        if self.rt.state == ACTIVE and self.rt.ext is not None:
+        if torch.is_grad_enabled() and self.rt.state == ACTIVE and self.rt.ext is not None:
             self.rt.ext.mark_layer(self.signature_layer)
 
     def lease_params(self, stream):
@@ -794,7 +815,8 @@ class PoolGroup:
         if not self.group.reduce_grads_enabled:
             return
         if (not self.group.replicate_grads_enabled
-                or getattr(self.group, "_pool_partial_pending", False)):
+                or getattr(self.group, "_pool_partial_pending", False)
+                or getattr(self, "_native_reduce_this_step", False)):
             return
         if rt.state != ACTIVE or self.g_lease is not None or self.g_used or self.g_bytes <= 0:
             return
@@ -893,18 +915,32 @@ class PoolGroup:
         self._grads = grads
         return self._dispatch_reduce(normal_work)
 
+    def _release_steering_for_native(self, normal_work: list) -> None:
+        rt = self.rt
+        if rt.ext is None:
+            return
+        if self.armed:
+            rt.ext.arm(self.armed, False)
+            self.armed = []
+
     def _dispatch_reduce(self, normal_work: list) -> bool:
         """Inside ``with torch.cuda.stream(reduce_stream)``; replaces the stock NCCL reduce dispatch."""
         rt = self.rt
         if rt.state != ACTIVE:
             return False
+        if getattr(self, "_native_reduce_this_step", False):
+            self._release_steering_for_native(normal_work)
+            return False
         if self.region is not None and rt.pr is not None and self._dispatch_kernel(normal_work):
             return True
         if rt.hsdp:
+            self._release_steering_for_native(normal_work)
+            self._native_reduce_this_step = True
             rt.stats["hsdp_native_reduces"] += 1
             return False
         group = self.group
         dp_group = group._dp_group
+        reduce_stream = torch.cuda.current_stream()
         have_slot = self.g_lease is not None
         items: list[tuple] = []
         steered: list[torch.Tensor] = []
@@ -922,9 +958,11 @@ class PoolGroup:
                 continue
             if slot is not None:
                 self._learn(p, grad, slot, relearn=rt.microbatches > 1)
+            grad.record_stream(reduce_stream)
             inp = grad.contiguous()
             if p._grad_dtype is not None and inp.dtype != p._grad_dtype:
                 inp = inp.to(p._grad_dtype)
+            inp.record_stream(reduce_stream)
             self.inflight.append(inp)
             items.append((p, inp))
         grad = None
@@ -969,14 +1007,16 @@ class PoolGroup:
         rt.stats["reduced_params"] += len(items)
         rt.stats["slot_hits"] += hits
         rt.stats["slot_misses"] += len(items) - hits
-        self._reduced_param_ids.update(id(p) for p, _ in items)
+        self._reduced_param_ids.update(id(p) for p, _ in items if id(p) in self.goff)
         self.accumulate = True
         return True
 
     def _dispatch_kernel(self, normal_work: list) -> bool:
         """Zero-copy reduce of the whole group (kernel transport). False → the NCCL path handles this call."""
         rt = self.rt
-        if len(normal_work) != len(self.params):
+        if getattr(self, "_native_reduce_this_step", False):
+            return False
+        if len(normal_work) != len(self.params) or any(id(p) not in self.goff for p in normal_work):
             rt.stats["kernel_partial_calls"] += 1
             return False
         # Rank-symmetric guard: if an earlier microbatch in this step only reduced a
@@ -999,6 +1039,7 @@ class PoolGroup:
         hits = 0
         steered = []
         tasks = []
+        missed = []
         for p in normal_work:
             gid = id(p)
             grad = self._grads[id(p)]
@@ -1009,8 +1050,33 @@ class PoolGroup:
                 continue
             if planned:
                 self._learn(p, grad, slot, relearn=rt.microbatches > 1)
-            tasks.append(CopyTask(grad, rt.g_view(base + self.goff[gid], self.gbytes[gid], dtype, grad.shape)))
-            self.inflight.append(grad)
+            missed.append((p, gid, grad, slot))
+        # Verify no missed slot overlaps an unevacuated live steered tensor before copying.
+        if missed and any(not rt.range_free(slot, slot + self.gbytes[gid]) for _p, gid, _g, slot in missed):
+            divert_base = self._late_slot(stream)
+            if divert_base is None:
+                raise RuntimeError(
+                    f"dmuon pool: group '{getattr(self.group, '_debug_name', self.gidx)}' slot occupied by "
+                    f"live tensor and no free pool range available for {self.g_bytes} bytes"
+                )
+            base = divert_base
+            # Diverted to a fresh range: all params (including former slot hits) must copy into divert_base.
+            if steered:
+                rt.ext.track(steered)
+                steered = []
+            hits = 0
+            tasks = []
+            for p in normal_work:
+                gid = id(p)
+                grad = self._grads[gid]
+                grad.record_stream(stream)
+                tasks.append(CopyTask(grad, rt.g_view(base + self.goff[gid], self.gbytes[gid], dtype, grad.shape)))
+                self.inflight.append(grad)
+        else:
+            for _p, gid, grad, _slot in missed:
+                grad.record_stream(stream)
+                tasks.append(CopyTask(grad, rt.g_view(base + self.goff[gid], self.gbytes[gid], dtype, grad.shape)))
+                self.inflight.append(grad)
         self.group._copy_executor.run(tasks, validate=False)
         grad = None
         if steered:
@@ -1042,12 +1108,15 @@ class PoolGroup:
         without advancing g_ring.ptr."""
         rt = self.rt
         static_off = rt.g_static.get(self.gidx)
-        if static_off is not None:
+        if static_off is not None and self.g_lease is None:
             lease = rt.g_ring.acquire_static(static_off, self.g_bytes, stream)
             if lease is not None:
                 lid, off, _end = lease
                 lo = rt.ptr_g + off
                 if rt.range_free(lo, lo + self.g_bytes):
+                    if self.g_divert is not None:
+                        rt.g_ring.release_range(self.g_divert, stream.record_event())
+                        self.g_divert = None
                     self.g_lease, self.g_start, self.release_event = lid, off, None
                     rt.stats["grad_diverts"] += 1
                     return off
@@ -1055,6 +1124,8 @@ class PoolGroup:
         start = rt.g_ring.take_free(self.g_bytes, rt.live_ranges_rel(), stream)
         if start is None:
             return None
+        if self.g_divert is not None:
+            rt.g_ring.release_range(self.g_divert, stream.record_event())
         self.g_divert, self.release_event = start, None
         rt.stats["grad_diverts"] += 1
         return start
@@ -1066,6 +1137,12 @@ class PoolGroup:
     def on_drain(self) -> None:
         """The waiting stream has waited this group's reduce (rolling drain / wait_for_reduce)."""
         rt = self.rt
+        if self.inflight and rt.ext is not None and rt.ptr_g and rt.pool_g is not None:
+            lo = rt.ptr_g
+            hi = lo + int(rt.pool_g.nbytes)
+            steered = [t for t in self.inflight if lo <= t.data_ptr() < hi]
+            if steered:
+                rt.ext.track(steered)
         self.inflight = []
         self._grads = {}
         if self.release_event is not None and (self.g_lease is not None or self.g_divert is not None):

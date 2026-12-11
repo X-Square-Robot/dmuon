@@ -170,11 +170,15 @@ class MatrixParamGroup:
     def copy_in_tasks(self, local_shard_rank):
         cached = self._copy_in_task_cache.get(local_shard_rank)
         if cached is not None:
-            units, sources, tasks = cached
-            if all(u._owned_data is s for u, s in zip(units, sources)):
+            units, sources, meta, tasks = cached
+            if all(
+                u._owned_data is s and (s.data_ptr(), s.shape, s.stride(), s.dtype) == m
+                for u, s, m in zip(units, sources, meta)
+            ):
                 return tasks
         units = []
         sources = []
+        meta = []
         tasks = []
         for by_owner in self.copy_in.values():
             for owner, (destinations, ulist) in by_owner.items():
@@ -183,9 +187,15 @@ class MatrixParamGroup:
                         src = unit._owned_data
                         units.append(unit)
                         sources.append(src)
+                        meta.append((src.data_ptr(), src.shape, src.stride(), src.dtype))
                         tasks.append(CopyTask(src, destination))
         tasks_tuple = tuple(tasks)
-        self._copy_in_task_cache[local_shard_rank] = (tuple(units), tuple(sources), tasks_tuple)
+        self._copy_in_task_cache[local_shard_rank] = (
+            tuple(units),
+            tuple(sources),
+            tuple(meta),
+            tasks_tuple,
+        )
         return tasks_tuple
 
     def broadcast(self, dp_group, global_owner_ranks, device):

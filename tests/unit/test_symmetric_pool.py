@@ -526,7 +526,7 @@ def test_multi_domain_pool_runtime_isolation_and_single_microbatch_reset():
         rt.groups = [SimpleNamespace(mb_reset=lambda: None, end_backward=lambda: None)]
         rt.ext = ext
         rt.ptr_g = ptr_g
-        rt.pool_g = SimpleNamespace(nbytes=lambda: nbytes)
+        rt.pool_g = torch.empty(nbytes, dtype=torch.uint8)
         rt.active_fwd_depth = 2
         pr._runtimes.add(rt)
         return rt
@@ -672,8 +672,10 @@ def test_partial_reduce_rank_symmetric_fallback_prevents_stale_accum():
         pB = SimpleNamespace(is_owner=owner_b, _reduced_grad=None)
         pg = pr.PoolGroup.__new__(pr.PoolGroup)
         pg.params = [pA, pB]
+        pg.goff = {id(pA): 0, id(pB): 16}
         pg.accumulate = True
         pg._reduced_param_ids = {id(pA)}  # MB0 only reduced pA on both ranks
+        pg._native_reduce_this_step = False
         pg.rt = SimpleNamespace(stats={"kernel_partial_calls": 0})
         return pg, pA, pB
 
@@ -690,4 +692,313 @@ def test_partial_reduce_rank_symmetric_fallback_prevents_stale_accum():
     # Once reset_accumulate() runs at step boundary, _reduced_param_ids and accumulate clear.
     pg_r0.reset_accumulate()
     assert pg_r0.accumulate is False and pg_r0._reduced_param_ids == set()
+
+
+def test_native_reduce_this_step_blocks_kernel_transition():
+    """Once native reduce runs for a group in a step, kernel reduce stays disabled until reset_accumulate."""
+    from types import SimpleNamespace
+    import dmuon._pool.runtime as pr
+
+    pA = SimpleNamespace(is_owner=True, _reduced_grad=torch.zeros(4))
+    pg = pr.PoolGroup.__new__(pr.PoolGroup)
+    pg.params = [pA]
+    pg.goff = {id(pA): 0}
+    pg.accumulate = False
+    pg._reduced_param_ids = set()
+    pg._native_reduce_this_step = True
+    pg.armed = []
+    pg._grads = {}
+    pg.rt = SimpleNamespace(state=pr.ACTIVE, ext=None, pr=object(), stats={"kernel_partial_calls": 0})
+    pg.region = 0
+
+    assert pg._dispatch_kernel([pA]) is False
+    assert pg._dispatch_reduce([pA]) is False
+
+    pg.reset_accumulate()
+    assert pg._native_reduce_this_step is False
+
+
+def test_notify_zero_grad_and_step_scoped_to_comm_ctx():
+    """notify_zero_grad(ctx_a) / notify_optimizer_step(ctx_a) must not reset ctx_b's accumulation state."""
+    from types import SimpleNamespace
+    import dmuon._pool.runtime as pr
+
+    def make_ctx():
+        pg = pr.PoolGroup.__new__(pr.PoolGroup)
+        pg.accumulate = True
+        pg._reduced_param_ids = {1}
+        pg._native_reduce_this_step = True
+        rt = pr.PoolRuntime.__new__(pr.PoolRuntime)
+        rt.state = pr.ACTIVE
+        rt.verbose = False
+        rt.groups = [pg]
+        ctx = SimpleNamespace(_dmuon_pool_runtimes={("k",): rt}, _dmuon_pool_runtime=rt)
+        pr._runtimes.add(rt)
+        return ctx, rt, pg
+
+    ctx_a, rt_a, pg_a = make_ctx()
+    ctx_b, rt_b, pg_b = make_ctx()
+    try:
+        pr.notify_zero_grad(ctx_a)
+        assert pg_a.accumulate is False and pg_a._reduced_param_ids == set() and pg_a._native_reduce_this_step is False
+        assert pg_b.accumulate is True and pg_b._reduced_param_ids == {1} and pg_b._native_reduce_this_step is True
+
+        pg_a.accumulate = True
+        pr.notify_optimizer_step(ctx_a)
+        assert pg_a.accumulate is False
+        assert pg_b.accumulate is True
+    finally:
+        pr._runtimes.discard(rt_a)
+        pr._runtimes.discard(rt_b)
+
+
+def test_on_forward_hook_no_grad_does_not_consume_need_begin():
+    """Eval passes under torch.no_grad() must not consume need_begin or call begin_microbatch/mark_layer."""
+    from types import SimpleNamespace
+    import dmuon._pool.runtime as pr
+
+    calls = {"begin": 0, "mark": 0}
+
+    class FakeExt:
+        def begin_microbatch(self):
+            calls["begin"] += 1
+
+        def mark_layer(self, layer):
+            calls["mark"] += 1
+
+    ext = FakeExt()
+    rt = pr.PoolRuntime.__new__(pr.PoolRuntime)
+    rt.state = pr.ACTIVE
+    rt.need_begin = True
+    rt.microbatches = 0
+    rt.ext = ext
+    pg = pr.PoolGroup.__new__(pr.PoolGroup)
+    pg.rt = rt
+    pg.signature_layer = 0
+    pg.g_used = False
+    pg.armed = []
+    rt.groups = [pg]
+    ctx = SimpleNamespace(_dmuon_pool_runtimes={("k",): rt}, _dmuon_pool_runtime=rt)
+
+    with torch.no_grad():
+        pr.on_forward_hook(ctx)
+        pg.mark_layer()
+    assert rt.need_begin is True
+    assert rt.microbatches == 0
+    assert calls["begin"] == 0 and calls["mark"] == 0
+
+    pr.on_forward_hook(ctx)
+    pg.mark_layer()
+    assert rt.need_begin is False
+    assert rt.microbatches == 1
+    assert calls["begin"] == 1 and calls["mark"] == 1
+
+
+def test_dispatch_kernel_rejects_unpooled_param():
+    """_dispatch_kernel must cleanly return False instead of KeyError if normal_work contains a non-pooled param."""
+    from types import SimpleNamespace
+    import dmuon._pool.runtime as pr
+
+    pA = SimpleNamespace(is_owner=True)
+    pExtra = SimpleNamespace(is_owner=True)
+    pg = pr.PoolGroup.__new__(pr.PoolGroup)
+    pg.params = [pA]
+    pg.goff = {id(pA): 0}
+    pg.accumulate = False
+    pg._reduced_param_ids = set()
+    pg._native_reduce_this_step = False
+    pg.rt = SimpleNamespace(stats={"kernel_partial_calls": 0})
+
+    assert pg._dispatch_kernel([pExtra]) is False
+    assert pg.rt.stats["kernel_partial_calls"] == 1
+
+
+def test_dispatch_kernel_divert_preserves_lease_and_releases_prior_divert(monkeypatch):
+    """_dispatch_kernel diversion must work with real Tensor pool_g.nbytes, preserve an
+    already-held g_lease, and release any prior g_divert instead of leaking it."""
+    from types import SimpleNamespace
+    import dmuon._pool.runtime as pr
+    from dmuon._pool.plan import ALIGN, ByteRing
+
+    class FakeEvent:
+        def query(self):
+            return True
+
+    class FakeStream:
+        def record_event(self):
+            return FakeEvent()
+
+        def wait_event(self, _ev):
+            pass
+
+    fake_stream = FakeStream()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: fake_stream)
+
+    pool_g = torch.zeros(4 * ALIGN, dtype=torch.uint8)
+    ptr_g = pool_g.data_ptr()
+
+    pA = SimpleNamespace(is_owner=False, _reduced_grad=None, _orig_size=(8,))
+    pB = SimpleNamespace(is_owner=False, _reduced_grad=None, _orig_size=(8,))
+    grad_a = pool_g[0:16].view(torch.bfloat16)  # slot hit at base=0, goff=0
+    grad_b = torch.ones(8, dtype=torch.bfloat16)  # missed slot at base=0, goff=16
+    grad_a.record_stream = lambda _s: None
+    grad_b.record_stream = lambda _s: None
+
+    # Live steered tensor occupies [ptr_g + 16, ptr_g + 32) so pB's slot is busy.
+    tracked = []
+    disarmed = []
+
+    class FakeExt:
+        def live_ranges(self):
+            return [ptr_g + 16, 16]
+
+        def evacuate(self, _lo, _hi):
+            return 0
+
+        def range_live(self, _lo, _hi):
+            return True
+
+        def track(self, ts):
+            tracked.extend(ts)
+
+        def arm(self, pids, flag):
+            disarmed.append((list(pids), flag))
+
+    run_calls = []
+
+    class FakePR:
+        def run(self, region, base, accumulate, scale):
+            run_calls.append((region, base, accumulate, scale))
+
+    copied_tasks = []
+
+    class FakeCopyExec:
+        def run(self, tasks, validate=False):
+            copied_tasks.extend(tasks)
+
+    ring = ByteRing(base=0, cap=4 * ALIGN)
+    lease = ring.acquire_static(0, ALIGN, fake_stream)
+    assert lease is not None
+    lid, off, _end = lease
+
+    rt = pr.PoolRuntime.__new__(pr.PoolRuntime)
+    rt.state = pr.ACTIVE
+    rt.ext = FakeExt()
+    rt.pr = FakePR()
+    rt.pool_g = pool_g
+    rt.ptr_g = ptr_g
+    rt.g_ring = ring
+    rt.g_static = {0: 0}
+    rt.microbatches = 1
+    rt.stats = {
+        "grad_evacuated": 0,
+        "grad_busy": 0,
+        "grad_diverts": 0,
+        "kernel_calls": 0,
+        "reduced_params": 0,
+        "slot_hits": 0,
+        "slot_misses": 0,
+        "kernel_partial_calls": 0,
+        "kernel_acc_without_grad": 0,
+    }
+
+    pg = pr.PoolGroup.__new__(pr.PoolGroup)
+    pg.rt = rt
+    pg.gidx = 0
+    pg.region = 0
+    pg.g_bytes = ALIGN
+    pg.params = [pA, pB]
+    pg.goff = {id(pA): 0, id(pB): 16}
+    pg.gbytes = {id(pA): 16, id(pB): 16}
+    pg.woff = {id(pA): 0, id(pB): 16}
+    pg.pid = {id(pA): 1, id(pB): 2}
+    pg.g_lease = lid
+    pg.g_start = off
+    pg.g_divert = None
+    pg.release_event = None
+    pg.armed = [1, 2]
+    pg.inflight = []
+    pg._grads = {id(pA): grad_a, id(pB): grad_b}
+    pg.accumulate = False
+    pg._reduced_param_ids = set()
+    pg._native_reduce_this_step = False
+    pg.kernel_scale = 1.0
+    pg.group = SimpleNamespace(_comm_dtype=torch.bfloat16, _copy_executor=FakeCopyExec(), _debug_name="g0")
+    pg._clear_grad = lambda _p: None
+
+    assert pg._dispatch_kernel([pA, pB]) is True
+    # Original g_lease must be preserved (not overwritten/leaked) while g_divert holds the fresh range.
+    assert pg.g_lease == lid
+    assert pg.g_divert is not None and pg.g_divert >= ALIGN
+    assert len(run_calls) == 1 and run_calls[0][1] == pg.g_divert
+    # Both params (including former slot hit pA) were copied into the diverted range.
+    assert len(copied_tasks) == 2
+    assert len(tracked) == 1 and tracked[0] is grad_a
+    assert disarmed == [([1, 2], False)]
+
+    # Calling _late_slot a second time when g_divert is already set must release the old divert range.
+    old_divert = pg.g_divert
+    new_divert = pg._late_slot(fake_stream)
+    assert new_divert is not None and new_divert != old_divert
+    assert pg.g_divert == new_divert
+    assert pg.g_lease == lid
+    # Only the new divert range remains in ring.extra (old_divert was moved to ring.retired).
+    assert list(ring.extra.keys()) == [new_divert]
+    assert any(r0 == old_divert for r0, _r1, _ev in ring.retired)
+
+
+def test_pre_backward_skips_after_native_fallback_and_on_drain_tracks_inflight():
+    """pre_backward must skip leasing/arming when _native_reduce_this_step is set,
+    _release_steering_for_native must disarm, and on_drain must track steered inflight tensors."""
+    from types import SimpleNamespace
+    import dmuon._pool.runtime as pr
+
+    armed_calls = []
+    tracked = []
+
+    class FakeExt:
+        def arm(self, pids, flag):
+            armed_calls.append((list(pids), flag))
+
+        def track(self, ts):
+            tracked.extend(ts)
+
+    pool_g = torch.zeros(128, dtype=torch.uint8)
+    steered_grad = pool_g[0:16].view(torch.bfloat16)
+    other_grad = torch.zeros(8, dtype=torch.bfloat16)
+
+    rt = pr.PoolRuntime.__new__(pr.PoolRuntime)
+    rt.state = pr.ACTIVE
+    rt.ext = FakeExt()
+    rt.pool_g = pool_g
+    rt.ptr_g = pool_g.data_ptr()
+
+    pg = pr.PoolGroup.__new__(pr.PoolGroup)
+    pg.rt = rt
+    pg.group = SimpleNamespace(reduce_grads_enabled=True, replicate_grads_enabled=True, _pool_partial_pending=False)
+    pg._native_reduce_this_step = True
+    pg.g_lease = None
+    pg.g_divert = None
+    pg.g_used = False
+    pg.g_bytes = 64
+    pg.release_event = None
+    pg.armed = [10, 11]
+    pg.inflight = [steered_grad, other_grad]
+    pg._grads = {}
+
+    # pre_backward must return early without touching g_used or leasing.
+    pg.pre_backward()
+    assert pg.g_used is False and pg.g_lease is None
+
+    # _release_steering_for_native must disarm immediately.
+    pg._release_steering_for_native([])
+    assert pg.armed == []
+    assert armed_calls == [([10, 11], False)]
+
+    # on_drain must track steered tensors in inflight before dropping them.
+    pg.on_drain()
+    assert pg.inflight == []
+    assert len(tracked) == 1 and tracked[0] is steered_grad
+
+
 

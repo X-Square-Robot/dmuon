@@ -620,6 +620,8 @@ void run_pool_bcast(const PoolBcastPlan& plan, const PoolBcastDev& dev, unsigned
                     int scaleout_size, ncclDevComm_t dev_comm, int team_mode, int sharing, int ctx_base,
                     const PoolBcastConfig& cfg, cudaStream_t stream, const int* rd_active) {
   const int busy_credit = plan.span >= kPoolBcastBusyMinBytes ? kPoolBcastBusyCredit : 0;
+  if (lsa_size < 2 || lsa_size > kBcMaxLsa)
+    throw std::runtime_error("pool broadcast: lsa_size out of supported range [2, 64]");
   if (plan.sp.lsa != lsa_size || plan.sp.nodes != scaleout_size || rank < 0 || rank >= lsa_size * scaleout_size)
     throw std::runtime_error("pool broadcast: plan topology differs from the communicator");
   if (base % 16 || base + plan.span > win_bytes) throw std::runtime_error("pool broadcast: slot outside the parameter window");

@@ -58,22 +58,34 @@ def baddbmm_outofplace(
     *,
     beta: float = 1.0,
     alpha: float = 1.0,
+    use_lt: bool = True,
 ) -> Tensor:
     """Compute ``D = alpha * (A @ B) + beta * C`` without aliasing ``C``.
 
     Uses ``cublasLtMatmul`` (zero DtoD copy) when the optional extension is
     loaded and inputs are eligible; otherwise falls back to ``torch.baddbmm``.
     """
-    ext = _load_baddbmm_lt()
+    ext = _load_baddbmm_lt() if use_lt else None
     if (
         ext is not None
+        and not torch.are_deterministic_algorithms_enabled()
         and C.is_cuda
+        and A.is_cuda
+        and B.is_cuda
+        and A.device == C.device
+        and B.device == C.device
         and C.ndim == 3
+        and A.ndim == 3
+        and B.ndim == 3
+        and A.shape[2] > 0
         and C.is_contiguous()
         and A.is_contiguous()
         and B.is_contiguous()
         and C.dtype == A.dtype == B.dtype
         and C.dtype in (torch.float16, torch.bfloat16)
+        and (C.data_ptr() & 15) == 0
+        and (A.data_ptr() & 15) == 0
+        and (B.data_ptr() & 15) == 0
     ):
         if C.dtype == torch.bfloat16 and torch.cuda.get_device_capability(C.device)[0] < 8:
             return torch.baddbmm(C, A, B, beta=beta, alpha=alpha)
@@ -199,6 +211,12 @@ def fused_muon_weight_update(
     """
     ext = _load_muon_fused()
     assert ext is not None
+    if not owned_views_2d:
+        return
+    if not upd_fp16.is_contiguous():
+        upd_fp16 = upd_fp16.contiguous()
+    if not all(o.is_contiguous() for o in owned_views_2d):
+        raise ValueError("fused_muon_weight_update requires contiguous owned tensors")
     M, N = owned_views_2d[0].shape
     runs = coalesce_contiguous_runs_3d(owned_views_2d)
     if len(runs) == 1:

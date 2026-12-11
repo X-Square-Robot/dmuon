@@ -53,6 +53,7 @@ struct PoolReduceConfig {
   unsigned long long star_max = 2ull << 20;
 };
 
+constexpr int kPoolMaxLsa = 64;
 constexpr int kPoolStarMaxNodes = 32;
 constexpr size_t kPoolInOffBytes = 512;
 constexpr size_t kPoolCtrStride = 8;

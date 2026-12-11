@@ -11,7 +11,7 @@
 
 | 目标平台 | 安装命令 | 包含的加速算子 |
 |---|---|---|
-| **CUDA SM80**（A100 / A800） | `pip install -e ".[syrk]" --no-build-isolation` | CuteDSL SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` |
+| **CUDA SM80**（A100 / A800） | `pip install -e ".[syrk]" --no-build-isolation` | CuteDSL SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` + `_baddbmm_lt_cuda` + `_muon_fused_cuda` |
 | **CUDA SM90+**（H100 / H200） | `pip install -e ".[quack]" --no-build-isolation` | Quack SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` + `_baddbmm_lt_cuda` + `_muon_fused_cuda` + `_pool_steer`（PyTorch ≥ 2.8）+ `_comm_cuda`（检测到 NCCL ≥ 2.30.4 且含 `nccl_device.h` 时） |
 | **Ascend 950DT**（实验性） | `DMUON_BUILD_CUDA=0 pip install -e . --no-build-isolation` | 原生 NPU/HCCL + 可选上游 TileLang v0.1.15 |
 | **纯 Python / CPU / 开发测试** | `pip install -e .`（或 `pip install -e ".[dev]"`） | 纯 PyTorch 回退实现（零原生编译） |
@@ -56,12 +56,14 @@ SM90 GPU 上所有原生扩展均正常加载时的预期输出：
     "cublas_always_available": True,
     "fast_clip_cuda": True,
     "layout_copy_cuda": True,
+    "baddbmm_lt_cuda": True,
+    "muon_fused_cuda": True,
     "pool_steer": True,
     "comm_cuda": True,
 }
 ```
 
-`fast_clip_cuda`、`layout_copy_cuda`、`pool_steer`、`comm_cuda` 四个字段会实际尝试加载对应扩展，能够真实反映当前 PyTorch 与 NCCL 运行库 ABI 是否匹配。
+`fast_clip_cuda`、`layout_copy_cuda`、`baddbmm_lt_cuda`、`muon_fused_cuda`、`pool_steer`、`comm_cuda` 六个字段会实际尝试加载对应扩展，能够真实反映当前 PyTorch 与 NCCL 运行库 ABI 是否匹配。
 
 ---
 
@@ -71,6 +73,8 @@ SM90 GPU 上所有原生扩展均正常加载时的预期输出：
 
 - **`dmuon._fast_clip_cuda`**：面向 `regular` / `muon` / `adamw` 的融合分段 L2 梯度裁剪。运行时开关：`DMUON_FAST_CLIP=0`（禁用）、`DMUON_FAST_CLIP_CHUNK_SIZE`（默认 `262144`）、`DMUON_FAST_CLIP_VERBOSE=1`（加载失败时直接抛错）。
 - **`dmuon._layout_copy_cuda`**：在 wrapping 边界合并参数布局转换与精度搬运。详见[矩阵布局](../guides/matrix-layouts.md#build-and-backends)。
+- **`dmuon._baddbmm_lt_cuda`**：Batched Gram Newton-Schulz 的非原地 strided-batched `cublasLtMatmul` 算子（运行时开关：`DMUON_BADDBMM_LT=0`）。
+- **`dmuon._muon_fused_cuda`**：Batched Gram Newton-Schulz 的融合 Pre-NS 与 Post-NS CUDA 算子（运行时开关：`DMUON_BATCHED_NS=0`、`DMUON_MUON_FUSED=0`）。
 - **`dmuon._pool_steer`**：对称池梯度重定向所用的 CUDA 分配器封装（在 PyTorch ≥ 2.8 自动编译，更早版本会干净跳过，不阻断安装）。
 - **`dmuon._comm_cuda`**：对称池零拷贝设备端广播与规约算子（检测到 CUDA ≥ 12.0 且 NCCL ≥ 2.30.4 含 `nccl_device.h` 时自动编译）。
 

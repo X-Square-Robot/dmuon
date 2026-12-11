@@ -113,13 +113,15 @@ def _extension_config():
             )
 
     try:
+        import re
+        import torch
         from torch.utils.cpp_extension import BuildExtension, CUDAExtension, CUDA_HOME
     except Exception as exc:
         print(f"DMuon native CUDA extensions skipped: {exc}")
         return [], {}
 
-    if CUDA_HOME is None:
-        print("DMuon native CUDA extensions skipped: CUDA_HOME is not available")
+    if CUDA_HOME is None or not getattr(torch.version, "cuda", None):
+        print("DMuon native CUDA extensions skipped: CUDA toolkit or CUDA-enabled PyTorch is not available")
         return [], {}
 
     ext_modules = []
@@ -147,9 +149,8 @@ def _extension_config():
         )
         summary.append(f"{name}=enabled")
 
-    import torch
-
-    torch_version = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
+    ver_match = re.match(r"(\d+)\.(\d+)", torch.__version__)
+    torch_version = (int(ver_match.group(1)), int(ver_match.group(2))) if ver_match else (0, 0)
     if torch_version >= (2, 8):
         ext_modules.append(
             CUDAExtension(
@@ -192,8 +193,14 @@ def _extension_config():
                 },
                 extra_link_args=[str(libdir / "libnccl.so.2"), "-Wl,-rpath," + str(libdir), "-lcuda"],
                 library_dirs=[
-                    str(Path(CUDA_HOME) / "lib64/stubs"),
-                    str(Path(CUDA_HOME) / "targets/x86_64-linux/lib/stubs"),
+                    str(d)
+                    for d in (
+                        Path(CUDA_HOME) / "lib64/stubs",
+                        Path(CUDA_HOME) / "targets/x86_64-linux/lib/stubs",
+                        Path(CUDA_HOME) / "targets/sbsa-linux/lib/stubs",
+                        Path(CUDA_HOME) / "targets/aarch64-linux/lib/stubs",
+                    )
+                    if d.is_dir()
                 ],
             )
         )

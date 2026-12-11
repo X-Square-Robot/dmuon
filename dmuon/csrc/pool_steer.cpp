@@ -266,7 +266,10 @@ struct SteerAllocatorBase : public CA::CUDAAllocator {
     const auto key = signature(n);
     if (!key) {
       g.unlock();
-      return base->allocate(n);
+      c10::DataPtr d = base->allocate(n);
+      g.lock();
+      g_trace.erase(d.get());
+      return d;
     }
     if (mode == 2) {
       auto it = g_steer.find(*key);
@@ -296,7 +299,7 @@ struct SteerAllocatorBase : public CA::CUDAAllocator {
             } else {
               g_live[p] = n;
               ++g_steered;
-              const int dev = c10::cuda::current_device();
+              const int dev = it->second.backing.get_device();
               return c10::DataPtr(p, new SteeredAllocation{p, it->second.backing}, &steer_delete,
                                   c10::Device(c10::DeviceType::CUDA, static_cast<c10::DeviceIndex>(dev)));
             }
@@ -388,9 +391,11 @@ void set_group_base(int64_t gidx, int64_t base_ptr) {
 }
 void add_steer(int64_t layer, int64_t rel, int64_t idx, int64_t nbytes, int64_t phase, int64_t slot, int64_t pid,
                const at::Tensor& backing) {
-  const auto lo = reinterpret_cast<int64_t>(backing.data_ptr());
-  TORCH_CHECK(backing.is_cuda() && backing.is_contiguous() && slot >= lo && nbytes > 0 &&
-              slot - lo <= static_cast<int64_t>(backing.nbytes()) - nbytes,
+  const auto lo = reinterpret_cast<uintptr_t>(backing.data_ptr());
+  const auto uslot = static_cast<uintptr_t>(slot);
+  TORCH_CHECK(backing.is_cuda() && backing.is_contiguous() && uslot >= lo && nbytes > 0 &&
+              uslot - lo <= static_cast<uintptr_t>(backing.nbytes()) &&
+              static_cast<uintptr_t>(nbytes) <= static_cast<uintptr_t>(backing.nbytes()) - (uslot - lo),
               "steering slot must lie inside its CUDA backing tensor");
   std::lock_guard<std::mutex> g(g_mu);
   g_steer[Key{layer, rel, idx, nbytes, phase}] = Target{reinterpret_cast<void*>(slot), -1, 0, pid, backing};
@@ -463,12 +468,14 @@ void track(const std::vector<at::Tensor>& ts) {
 // wrapped caching allocator on the current stream and repoint its storage (the user's tensor keeps its values; the
 // old pointer's deleter frees the slot). Returns how many were moved; untracked ones stay (the caller sees them busy).
 int64_t evacuate(int64_t lo, int64_t hi) {
+  const auto ulo = static_cast<uintptr_t>(lo);
+  const auto uhi = static_cast<uintptr_t>(hi);
   std::vector<c10::intrusive_ptr<c10::StorageImpl>> todo;
   {
     std::lock_guard<std::mutex> g(g_mu);
     for (const auto& kv : g_live) {
-      const int64_t a = reinterpret_cast<int64_t>(kv.first);
-      if (!(a < hi && lo < a + static_cast<int64_t>(kv.second))) continue;
+      const auto a = reinterpret_cast<uintptr_t>(kv.first);
+      if (!(a < uhi && ulo < a + kv.second)) continue;
       auto it = g_track.find(kv.first);
       if (it == g_track.end()) continue;
       auto strong = it->second.lock();

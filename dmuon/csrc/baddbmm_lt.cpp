@@ -10,6 +10,7 @@
 #include <torch/extension.h>
 
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 
@@ -79,6 +80,20 @@ CachedPlan get_or_create_plan(
     }
 
     CachedPlan plan{};
+    struct PlanCleanupGuard {
+        CachedPlan* p;
+        bool committed = false;
+        ~PlanCleanupGuard() {
+            if (!committed && p != nullptr) {
+                if (p->op_desc) cublasLtMatmulDescDestroy(p->op_desc);
+                if (p->a_desc) cublasLtMatrixLayoutDestroy(p->a_desc);
+                if (p->b_desc) cublasLtMatrixLayoutDestroy(p->b_desc);
+                if (p->c_desc) cublasLtMatrixLayoutDestroy(p->c_desc);
+                if (p->d_desc) cublasLtMatrixLayoutDestroy(p->d_desc);
+            }
+        }
+    } cleanup{&plan, false};
+
     check_cublas(
         cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
         "cublasLtMatmulDescCreate"
@@ -114,6 +129,12 @@ CachedPlan get_or_create_plan(
     make_layout(&plan.d_desc, N, M, N, M * N);
 
     cublasLtMatmulPreference_t pref = nullptr;
+    struct PrefCleanupGuard {
+        cublasLtMatmulPreference_t* p;
+        ~PrefCleanupGuard() {
+            if (p != nullptr && *p != nullptr) cublasLtMatmulPreferenceDestroy(*p);
+        }
+    } pref_guard{&pref};
     check_cublas(cublasLtMatmulPreferenceCreate(&pref), "PreferenceCreate");
     check_cublas(
         cublasLtMatmulPreferenceSetAttribute(
@@ -128,7 +149,6 @@ CachedPlan get_or_create_plan(
         handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.d_desc,
         pref, 1, &heur, &returned
     );
-    cublasLtMatmulPreferenceDestroy(pref);
     plan.has_algo = (
         st == CUBLAS_STATUS_SUCCESS &&
         returned > 0 &&
@@ -142,13 +162,9 @@ CachedPlan get_or_create_plan(
     std::lock_guard<std::mutex> lock(g_mu);
     auto [it, inserted] = g_plan_cache.emplace(key, plan);
     if (!inserted) {
-        cublasLtMatmulDescDestroy(plan.op_desc);
-        cublasLtMatrixLayoutDestroy(plan.a_desc);
-        cublasLtMatrixLayoutDestroy(plan.b_desc);
-        cublasLtMatrixLayoutDestroy(plan.c_desc);
-        cublasLtMatrixLayoutDestroy(plan.d_desc);
         return it->second;
     }
+    cleanup.committed = true;
     return plan;
 }
 
@@ -162,6 +178,7 @@ torch::Tensor baddbmm_lt(
     double alpha_val
 ) {
     TORCH_CHECK(C.is_cuda() && A.is_cuda() && B.is_cuda(), "All tensors must be CUDA");
+    TORCH_CHECK(A.device() == C.device() && B.device() == C.device(), "All tensors must be on the same CUDA device");
     TORCH_CHECK(C.dim() == 3 && A.dim() == 3 && B.dim() == 3, "All tensors must be 3D");
     TORCH_CHECK(C.is_contiguous() && A.is_contiguous() && B.is_contiguous(), "All tensors must be contiguous");
     TORCH_CHECK(C.scalar_type() == A.scalar_type() && C.scalar_type() == B.scalar_type(), "Dtypes must match");
@@ -174,12 +191,24 @@ torch::Tensor baddbmm_lt(
     const int64_t M = A.size(1);
     const int64_t K = A.size(2);
     const int64_t N = B.size(2);
+    TORCH_CHECK(batch <= std::numeric_limits<int32_t>::max(), "batch exceeds int32 max");
     TORCH_CHECK(B.size(0) == batch && B.size(1) == K, "B shape mismatch");
     TORCH_CHECK(C.size(0) == batch && C.size(1) == M && C.size(2) == N, "C shape mismatch");
 
     c10::cuda::CUDAGuard guard(C.device());
     auto D = torch::empty({batch, M, N}, C.options());
     if (batch == 0 || M == 0 || N == 0) {
+        return D;
+    }
+    if (K == 0) {
+        if (beta_val == 0.0) {
+            D.zero_();
+        } else {
+            D.copy_(C);
+            if (beta_val != 1.0) {
+                D.mul_(beta_val);
+            }
+        }
         return D;
     }
 

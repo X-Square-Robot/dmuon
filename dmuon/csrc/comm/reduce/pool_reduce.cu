@@ -111,8 +111,6 @@ __device__ __forceinline__ void store_result(uint4* out, int i, int full, unsign
   store_tail(out, i, full, valid, v, accumulate);  // the segment's last partial vector (cold, out of line)
 }
 
-constexpr int kPoolMaxLsa = 64;
-
 // kChunk: 16 B vectors per thread whose loads are in flight together (8 for small regions).
 template <int kThreads, int kChunk>
 __global__ void __launch_bounds__(kThreads, 1) pool_reduce_kernel(

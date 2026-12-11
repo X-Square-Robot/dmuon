@@ -76,6 +76,7 @@ def batched_gram_newton_schulz_fp16(
     coefficients: Optional[Sequence[Sequence[float]]] = None,
     restart_iterations: Optional[Sequence[int]] = None,
     eye_cache: Optional[dict] = None,
+    use_lt: bool = True,
 ) -> Tensor:
     """Run batched Gram-space Newton-Schulz on normalized FP16 ``X [B, m, n]`` (``m <= n``)."""
     if coefficients is None:
@@ -101,14 +102,14 @@ def batched_gram_newton_schulz_fp16(
             X = torch.bmm(Q, X)
             R = torch.bmm(X, X.transpose(1, 2))
             Q = None
-        Z = baddbmm_outofplace(R, R, R, beta=b, alpha=c)
+        Z = baddbmm_outofplace(R, R, R, beta=b, alpha=c, use_lt=use_lt)
         if Q is None:
             Q = Z + a * eye
         else:
-            Q = baddbmm_outofplace(Q, Z, Q, beta=a, alpha=1.0)
+            Q = baddbmm_outofplace(Q, Z, Q, beta=a, alpha=1.0, use_lt=use_lt)
         if i < n_steps - 1 and (i + 1) not in restart_iterations:
-            RZ = baddbmm_outofplace(R, R, Z, beta=a, alpha=1.0)
-            R = baddbmm_outofplace(RZ, Z, RZ, beta=a, alpha=1.0)
+            RZ = baddbmm_outofplace(R, R, Z, beta=a, alpha=1.0, use_lt=use_lt)
+            R = baddbmm_outofplace(RZ, Z, RZ, beta=a, alpha=1.0, use_lt=use_lt)
     assert Q is not None
     return torch.bmm(Q, X)
 
@@ -120,19 +121,21 @@ def batched_gram_newton_schulz(
     coefficients: Optional[Sequence[Sequence[float]]] = None,
     restart_iterations: Optional[Sequence[int]] = None,
     eye_cache: Optional[dict] = None,
+    use_lt: bool = True,
 ) -> Tensor:
     """Run batched Gram-space Newton-Schulz on arbitrary-dtype 3D ``G [B, M, N]``."""
     X = G.float()
     transposed = X.shape[1] > X.shape[2]
+    norms = X.norm(dim=(1, 2)).clamp_min(0.0).add_(eps)
     if transposed:
         X = X.transpose(1, 2)
-    norms = X.flatten(1).norm(dim=1).clamp_min(0.0).add_(eps)
     X = (X / norms.view(-1, 1, 1)).half().contiguous()
     out = batched_gram_newton_schulz_fp16(
         X,
         coefficients=coefficients,
         restart_iterations=restart_iterations,
         eye_cache=eye_cache,
+        use_lt=use_lt,
     )
     if transposed:
         out = out.transpose(1, 2)
@@ -189,6 +192,22 @@ class BatchedMuonExecutor:
                 return buf_3d, True
 
         if buf_3d is None:
+            # Evict stale cached 3D buffers whose parameter sets overlap dp_ids
+            # (e.g. dynamic MoE expert activation subsets) so dead buffers do not
+            # accumulate unboundedly in GPU memory.
+            dp_id_set = set(dp_ids)
+            stale_keys = [
+                k for k in self._buf3d_cache
+                if k[3] == device and not dp_id_set.isdisjoint(k[4])
+            ]
+            for k in stale_keys:
+                del self._buf3d_cache[k]
+            stale_ptr_keys = [
+                k for k in self._own_ptr_cache
+                if k[2] == device and not dp_id_set.isdisjoint(k[3])
+            ]
+            for k in stale_ptr_keys:
+                del self._own_ptr_cache[k]
             buf_3d = torch.empty((n_b, m0, n0), device=device, dtype=state_dtype)
             self._buf3d_cache[b_key] = buf_3d
 
@@ -243,10 +262,9 @@ class BatchedMuonExecutor:
             mu=mu,
         )
 
-        # Only disable muon_pre_ns_cuda (atomicAdd Frobenius norm) under actual
-        # PyTorch deterministic mode. ``NewtonSchulz.deterministic`` is a legacy
-        # alias for ``kernel="cublas"`` and must not disable fused pre/post NS.
-        is_det = torch.are_deterministic_algorithms_enabled()
+        # Disable muon_pre_ns_cuda (atomicAdd Frobenius norm) when deterministic
+        # mode is explicitly requested via PyTorch or NewtonSchulz(deterministic=True).
+        is_det = bool(deterministic) or torch.are_deterministic_algorithms_enabled()
         can_fused = (
             device.type == "cuda"
             and not is_det
@@ -264,7 +282,7 @@ class BatchedMuonExecutor:
             if can_fused
             else (m0 * n0 * 8 + m_small * m_small * 12)
         )
-        chunk_b = max(1, min(n_b, _workspace_budget_bytes() // max(1, bytes_per_mat)))
+        chunk_b = max(1, min(n_b, 65535, _workspace_budget_bytes() // max(1, bytes_per_mat)))
         scale = 0.2 * (max(m0, n0) ** 0.5)
         wd_factor = 1.0 - lr * wd
         step_alpha = -lr * scale
@@ -309,15 +327,13 @@ class BatchedMuonExecutor:
                     g_fp32 = _stack_grads_3d(g_c).float()
                     b_chunk.mul_(mu).add_(g_fp32)
                     if nesterov:
-                        g_fp32.add_(b_chunk, alpha=mu)
-                        X_fp32 = g_fp32
+                        X_fp32 = g_fp32.add(b_chunk, alpha=mu)
                     else:
                         X_fp32 = b_chunk if b_chunk.dtype == torch.float32 else b_chunk.float()
                 else:
                     if nesterov:
                         g_fp32 = _stack_grads_3d(g_c).float()
-                        g_fp32.add_(b_chunk, alpha=mu)
-                        X_fp32 = g_fp32
+                        X_fp32 = g_fp32.add(b_chunk, alpha=mu)
                     else:
                         X_fp32 = b_chunk if b_chunk.dtype == torch.float32 else b_chunk.float()
 
@@ -328,6 +344,7 @@ class BatchedMuonExecutor:
                         coefficients=coefficients,
                         restart_iterations=restart_iterations,
                         eye_cache=self._eye_cache,
+                        use_lt=not is_det,
                     )
                 finally:
                     if profile_end is not None:

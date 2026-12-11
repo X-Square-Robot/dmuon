@@ -4,6 +4,7 @@
 // scattered device pointer arrays (zero torch.cat, zero _owned_data rebinding).
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -90,10 +91,10 @@ __global__ void muon_mom_norm_sq_vec4_kernel(
     float mu,
     int64_t n4_per_mat
 ) {
-    const int b = blockIdx.x;
+    const int b = blockIdx.y;
     const GType* g_mat = g_acc.mat_ptr(b);
     float4* b4 = reinterpret_cast<float4*>(buf) + static_cast<int64_t>(b) * n4_per_mat;
-    const int64_t start = static_cast<int64_t>(blockIdx.y) * 1024 + threadIdx.x;
+    const int64_t start = static_cast<int64_t>(blockIdx.x) * 1024 + threadIdx.x;
     float acc = 0.0f;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -147,10 +148,10 @@ __global__ void muon_mom_norm_sq_scalar_kernel(
     float mu,
     int64_t n_per_mat
 ) {
-    const int b = blockIdx.x;
+    const int b = blockIdx.y;
     const GType* g_mat = g_acc.mat_ptr(b);
     float* b_mat = buf + static_cast<int64_t>(b) * n_per_mat;
-    const int64_t start = static_cast<int64_t>(blockIdx.y) * 1024 + threadIdx.x;
+    const int64_t start = static_cast<int64_t>(blockIdx.x) * 1024 + threadIdx.x;
     float acc = 0.0f;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -193,13 +194,13 @@ __global__ void muon_norm_cast_1d_vec4_kernel(
     float eps,
     int64_t n4_per_mat
 ) {
-    const int b = blockIdx.x;
+    const int b = blockIdx.y;
     const float inv = 1.0f / (sqrtf(norm_sq[b]) + eps);
     const GType* g_mat = g_acc.mat_ptr(b);
     const int64_t base4 = static_cast<int64_t>(b) * n4_per_mat;
     const float4* b4 = reinterpret_cast<const float4*>(buf) + base4;
     uint2* o2 = reinterpret_cast<uint2*>(out) + base4;
-    const int64_t start = static_cast<int64_t>(blockIdx.y) * 1024 + threadIdx.x;
+    const int64_t start = static_cast<int64_t>(blockIdx.x) * 1024 + threadIdx.x;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         int64_t i = start + k * 256;
@@ -232,13 +233,13 @@ __global__ void muon_norm_cast_1d_scalar_kernel(
     float eps,
     int64_t n_per_mat
 ) {
-    const int b = blockIdx.x;
+    const int b = blockIdx.y;
     const float inv = 1.0f / (sqrtf(norm_sq[b]) + eps);
     const GType* g_mat = g_acc.mat_ptr(b);
     const int64_t base = static_cast<int64_t>(b) * n_per_mat;
     const float* b_mat = buf + base;
     __half* o_mat = out + base;
-    const int64_t start = static_cast<int64_t>(blockIdx.y) * 1024 + threadIdx.x;
+    const int64_t start = static_cast<int64_t>(blockIdx.x) * 1024 + threadIdx.x;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         int64_t i = start + k * 256;
@@ -379,10 +380,10 @@ __global__ void muon_weight_update_1d_vec4_kernel(
     float step_alpha,
     int64_t n4_per_mat
 ) {
-    const int b = blockIdx.x;
+    const int b = blockIdx.y;
     float4* o4 = reinterpret_cast<float4*>(own_acc.mat_ptr(b));
     const uint2* u2 = reinterpret_cast<const uint2*>(upd) + static_cast<int64_t>(b) * n4_per_mat;
-    const int64_t start = static_cast<int64_t>(blockIdx.y) * 1024 + threadIdx.x;
+    const int64_t start = static_cast<int64_t>(blockIdx.x) * 1024 + threadIdx.x;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         int64_t i = start + k * 256;
@@ -416,10 +417,10 @@ __global__ void muon_weight_update_1d_scalar_kernel(
     float step_alpha,
     int64_t n_per_mat
 ) {
-    const int b = blockIdx.x;
+    const int b = blockIdx.y;
     float* o_mat = own_acc.mat_ptr(b);
     const __half* u_mat = upd + static_cast<int64_t>(b) * n_per_mat;
-    const int64_t start = static_cast<int64_t>(blockIdx.y) * 1024 + threadIdx.x;
+    const int64_t start = static_cast<int64_t>(blockIdx.x) * 1024 + threadIdx.x;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         int64_t i = start + k * 256;
@@ -562,6 +563,10 @@ static void dispatch_pre_ns_impl(
     bool g_aligned,
     cudaStream_t stream
 ) {
+    if (B == 0 || M == 0 || N == 0) {
+        return;
+    }
+    TORCH_CHECK(B > 0 && B <= 65535, "muon_pre_ns_cuda batch size must be in [1, 65535], got ", B);
     const int64_t n_elems = static_cast<int64_t>(M) * N;
     const bool vec4_1d = g_aligned &&
                          ((n_elems & 3) == 0) &&
@@ -571,8 +576,9 @@ static void dispatch_pre_ns_impl(
 
     if (vec4_1d) {
         const int64_t n4 = n_elems >> 2;
-        const int gy = static_cast<int>((n4 + 1023) / 1024);
-        dim3 grid1(B, gy);
+        const int64_t gx64 = (n4 + 1023) / 1024;
+        TORCH_CHECK(gx64 <= INT32_MAX, "muon_pre_ns_cuda 1D vec4 grid.x overflow");
+        dim3 grid1(static_cast<unsigned int>(gx64), static_cast<unsigned int>(B));
         if (update_buf && nesterov)
             muon_mom_norm_sq_vec4_kernel<GType, GAccessor, true, true><<<grid1, 256, 0, stream>>>(g_acc, bp, nsqp, mu, n4);
         else if (update_buf && !nesterov)
@@ -582,8 +588,9 @@ static void dispatch_pre_ns_impl(
         else
             muon_mom_norm_sq_vec4_kernel<GType, GAccessor, false, false><<<grid1, 256, 0, stream>>>(g_acc, bp, nsqp, mu, n4);
     } else {
-        const int gy = static_cast<int>((n_elems + 1023) / 1024);
-        dim3 grid1(B, gy);
+        const int64_t gx64 = (n_elems + 1023) / 1024;
+        TORCH_CHECK(gx64 <= INT32_MAX, "muon_pre_ns_cuda 1D scalar grid.x overflow");
+        dim3 grid1(static_cast<unsigned int>(gx64), static_cast<unsigned int>(B));
         if (update_buf && nesterov)
             muon_mom_norm_sq_scalar_kernel<GType, GAccessor, true, true><<<grid1, 256, 0, stream>>>(g_acc, bp, nsqp, mu, n_elems);
         else if (update_buf && !nesterov)
@@ -593,16 +600,25 @@ static void dispatch_pre_ns_impl(
         else
             muon_mom_norm_sq_scalar_kernel<GType, GAccessor, false, false><<<grid1, 256, 0, stream>>>(g_acc, bp, nsqp, mu, n_elems);
     }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     if (transposed) {
         if (vec4_2d) {
-            dim3 grid2((N + 63) / 64, (M + 63) / 64, B);
+            const int64_t gx = (static_cast<int64_t>(N) + 63) / 64;
+            const int64_t gy = (static_cast<int64_t>(M) + 63) / 64;
+            TORCH_CHECK(gx <= INT32_MAX, "muon_pre_ns_cuda 2D transpose grid.x overflow");
+            TORCH_CHECK(gy <= 65535, "muon_pre_ns_cuda 2D transpose grid.y exceeds 65535");
+            dim3 grid2(static_cast<unsigned int>(gx), static_cast<unsigned int>(gy), static_cast<unsigned int>(B));
             if (nesterov)
                 muon_norm_cast_transpose_2d_64_kernel<GType, GAccessor, true><<<grid2, 256, 0, stream>>>(g_acc, bp, nsqp, op, mu, eps, M, N);
             else
                 muon_norm_cast_transpose_2d_64_kernel<GType, GAccessor, false><<<grid2, 256, 0, stream>>>(g_acc, bp, nsqp, op, mu, eps, M, N);
         } else {
-            dim3 grid2((N + 31) / 32, (M + 31) / 32, B);
+            const int64_t gx = (static_cast<int64_t>(N) + 31) / 32;
+            const int64_t gy = (static_cast<int64_t>(M) + 31) / 32;
+            TORCH_CHECK(gx <= INT32_MAX, "muon_pre_ns_cuda 2D transpose grid.x overflow");
+            TORCH_CHECK(gy <= 65535, "muon_pre_ns_cuda 2D transpose grid.y exceeds 65535");
+            dim3 grid2(static_cast<unsigned int>(gx), static_cast<unsigned int>(gy), static_cast<unsigned int>(B));
             if (nesterov)
                 muon_norm_cast_transpose_2d_scalar_kernel<GType, GAccessor, true><<<grid2, 256, 0, stream>>>(g_acc, bp, nsqp, op, mu, eps, M, N);
             else
@@ -611,21 +627,22 @@ static void dispatch_pre_ns_impl(
     } else {
         if (vec4_1d) {
             const int64_t n4 = n_elems >> 2;
-            const int gy = static_cast<int>((n4 + 1023) / 1024);
-            dim3 grid2(B, gy);
+            const int64_t gx64 = (n4 + 1023) / 1024;
+            dim3 grid2(static_cast<unsigned int>(gx64), static_cast<unsigned int>(B));
             if (nesterov)
                 muon_norm_cast_1d_vec4_kernel<GType, GAccessor, true><<<grid2, 256, 0, stream>>>(g_acc, bp, nsqp, op, mu, eps, n4);
             else
                 muon_norm_cast_1d_vec4_kernel<GType, GAccessor, false><<<grid2, 256, 0, stream>>>(g_acc, bp, nsqp, op, mu, eps, n4);
         } else {
-            const int gy = static_cast<int>((n_elems + 1023) / 1024);
-            dim3 grid2(B, gy);
+            const int64_t gx64 = (n_elems + 1023) / 1024;
+            dim3 grid2(static_cast<unsigned int>(gx64), static_cast<unsigned int>(B));
             if (nesterov)
                 muon_norm_cast_1d_scalar_kernel<GType, GAccessor, true><<<grid2, 256, 0, stream>>>(g_acc, bp, nsqp, op, mu, eps, n_elems);
             else
                 muon_norm_cast_1d_scalar_kernel<GType, GAccessor, false><<<grid2, 256, 0, stream>>>(g_acc, bp, nsqp, op, mu, eps, n_elems);
         }
     }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <typename OAccessor>
@@ -642,18 +659,30 @@ static void dispatch_weight_update_impl(
     bool own_aligned,
     cudaStream_t stream
 ) {
+    if (B == 0 || M == 0 || N == 0) {
+        return;
+    }
+    TORCH_CHECK(B > 0 && B <= 65535, "muon_weight_update_cuda batch size must be in [1, 65535], got ", B);
     const int64_t n_elems = static_cast<int64_t>(M) * N;
     const bool upd_aligned = (reinterpret_cast<uintptr_t>(updp) & 7) == 0;
     if (transposed) {
         const bool vec4_2d = own_aligned && upd_aligned && ((M & 3) == 0) && ((N & 3) == 0);
         if (vec4_2d) {
-            dim3 grid((N + 63) / 64, (M + 63) / 64, B);
+            const int64_t gx = (static_cast<int64_t>(N) + 63) / 64;
+            const int64_t gy = (static_cast<int64_t>(M) + 63) / 64;
+            TORCH_CHECK(gx <= INT32_MAX, "muon_weight_update_cuda 2D transpose grid.x overflow");
+            TORCH_CHECK(gy <= 65535, "muon_weight_update_cuda 2D transpose grid.y exceeds 65535");
+            dim3 grid(static_cast<unsigned int>(gx), static_cast<unsigned int>(gy), static_cast<unsigned int>(B));
             if (has_wd)
                 muon_weight_update_transpose_2d_64_kernel<OAccessor, true><<<grid, 256, 0, stream>>>(own_acc, updp, wd_factor, step_alpha, M, N);
             else
                 muon_weight_update_transpose_2d_64_kernel<OAccessor, false><<<grid, 256, 0, stream>>>(own_acc, updp, wd_factor, step_alpha, M, N);
         } else {
-            dim3 grid((N + 31) / 32, (M + 31) / 32, B);
+            const int64_t gx = (static_cast<int64_t>(N) + 31) / 32;
+            const int64_t gy = (static_cast<int64_t>(M) + 31) / 32;
+            TORCH_CHECK(gx <= INT32_MAX, "muon_weight_update_cuda 2D transpose grid.x overflow");
+            TORCH_CHECK(gy <= 65535, "muon_weight_update_cuda 2D transpose grid.y exceeds 65535");
+            dim3 grid(static_cast<unsigned int>(gx), static_cast<unsigned int>(gy), static_cast<unsigned int>(B));
             if (has_wd)
                 muon_weight_update_transpose_2d_scalar_kernel<OAccessor, true><<<grid, 256, 0, stream>>>(own_acc, updp, wd_factor, step_alpha, M, N);
             else
@@ -663,21 +692,24 @@ static void dispatch_weight_update_impl(
         const bool vec4_1d = own_aligned && upd_aligned && ((n_elems & 3) == 0);
         if (vec4_1d) {
             const int64_t n4 = n_elems >> 2;
-            const int gy = static_cast<int>((n4 + 1023) / 1024);
-            dim3 grid(B, gy);
+            const int64_t gx64 = (n4 + 1023) / 1024;
+            TORCH_CHECK(gx64 <= INT32_MAX, "muon_weight_update_cuda 1D vec4 grid.x overflow");
+            dim3 grid(static_cast<unsigned int>(gx64), static_cast<unsigned int>(B));
             if (has_wd)
                 muon_weight_update_1d_vec4_kernel<OAccessor, true><<<grid, 256, 0, stream>>>(own_acc, updp, wd_factor, step_alpha, n4);
             else
                 muon_weight_update_1d_vec4_kernel<OAccessor, false><<<grid, 256, 0, stream>>>(own_acc, updp, wd_factor, step_alpha, n4);
         } else {
-            const int gy = static_cast<int>((n_elems + 1023) / 1024);
-            dim3 grid(B, gy);
+            const int64_t gx64 = (n_elems + 1023) / 1024;
+            TORCH_CHECK(gx64 <= INT32_MAX, "muon_weight_update_cuda 1D scalar grid.x overflow");
+            dim3 grid(static_cast<unsigned int>(gx64), static_cast<unsigned int>(B));
             if (has_wd)
                 muon_weight_update_1d_scalar_kernel<OAccessor, true><<<grid, 256, 0, stream>>>(own_acc, updp, wd_factor, step_alpha, n_elems);
             else
                 muon_weight_update_1d_scalar_kernel<OAccessor, false><<<grid, 256, 0, stream>>>(own_acc, updp, wd_factor, step_alpha, n_elems);
         }
     }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace
@@ -693,13 +725,42 @@ void muon_pre_ns_cuda(
     bool nesterov,
     bool transposed
 ) {
+    TORCH_CHECK(g_3d.is_cuda() && buf_3d.is_cuda() && norm_sq.is_cuda() && out.is_cuda(),
+                "All tensors must be CUDA");
+    TORCH_CHECK(g_3d.device() == buf_3d.device() && norm_sq.device() == buf_3d.device() &&
+                out.device() == buf_3d.device(), "All tensors must be on the same CUDA device");
+    TORCH_CHECK(g_3d.dim() == 3 && buf_3d.dim() == 3 && out.dim() == 3,
+                "g_3d, buf_3d, and out must be 3D tensors");
+    TORCH_CHECK(g_3d.is_contiguous() && buf_3d.is_contiguous() &&
+                norm_sq.is_contiguous() && out.is_contiguous(),
+                "All tensors must be contiguous");
+    TORCH_CHECK(buf_3d.scalar_type() == torch::kFloat32 && norm_sq.scalar_type() == torch::kFloat32 &&
+                out.scalar_type() == torch::kFloat16,
+                "buf_3d/norm_sq must be float32 and out must be float16");
+    TORCH_CHECK(g_3d.sizes() == buf_3d.sizes(), "g_3d and buf_3d shapes must match");
+
     c10::cuda::CUDAGuard guard(buf_3d.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    const int B = static_cast<int>(buf_3d.size(0));
-    const int M = static_cast<int>(buf_3d.size(1));
-    const int N = static_cast<int>(buf_3d.size(2));
+    const int64_t B64 = buf_3d.size(0);
+    const int64_t M64 = buf_3d.size(1);
+    const int64_t N64 = buf_3d.size(2);
+    TORCH_CHECK(B64 >= 0 && B64 <= 65535, "muon_pre_ns_cuda batch size must be in [0, 65535], got ", B64);
+    TORCH_CHECK(M64 >= 0 && M64 <= INT32_MAX && N64 >= 0 && N64 <= INT32_MAX,
+                "muon_pre_ns_cuda matrix dimensions exceed INT32_MAX");
+    const int B = static_cast<int>(B64);
+    const int M = static_cast<int>(M64);
+    const int N = static_cast<int>(N64);
+    TORCH_CHECK(norm_sq.numel() >= B64, "norm_sq length must be >= batch size");
+    if (transposed) {
+        TORCH_CHECK(out.size(0) == B && out.size(1) == N && out.size(2) == M, "out shape mismatch (transposed)");
+    } else {
+        TORCH_CHECK(out.size(0) == B && out.size(1) == M && out.size(2) == N, "out shape mismatch");
+    }
+    if (B == 0 || M == 0 || N == 0) {
+        return;
+    }
     const int64_t stride = static_cast<int64_t>(M) * N;
-    cudaMemsetAsync(norm_sq.data_ptr<float>(), 0, B * sizeof(float), stream);
+    C10_CUDA_CHECK(cudaMemsetAsync(norm_sq.data_ptr<float>(), 0, static_cast<size_t>(B) * sizeof(float), stream));
 
     float* bp = buf_3d.data_ptr<float>();
     float* nsqp = norm_sq.data_ptr<float>();
@@ -748,13 +809,39 @@ void muon_pre_ns_ptr_cuda(
 ) {
     TORCH_CHECK(g_ptrs.is_cuda() && g_ptrs.scalar_type() == torch::kInt64 && g_ptrs.is_contiguous(),
                 "g_ptrs must be contiguous CUDA int64 tensor");
+    TORCH_CHECK(buf_3d.is_cuda() && norm_sq.is_cuda() && out.is_cuda(),
+                "buf_3d, norm_sq, and out must be CUDA tensors");
+    TORCH_CHECK(g_ptrs.device() == buf_3d.device() && norm_sq.device() == buf_3d.device() &&
+                out.device() == buf_3d.device(), "All tensors must be on the same CUDA device");
+    TORCH_CHECK(buf_3d.dim() == 3 && out.dim() == 3, "buf_3d and out must be 3D tensors");
+    TORCH_CHECK(buf_3d.is_contiguous() && norm_sq.is_contiguous() && out.is_contiguous(),
+                "buf_3d, norm_sq, and out must be contiguous");
+    TORCH_CHECK(buf_3d.scalar_type() == torch::kFloat32 && norm_sq.scalar_type() == torch::kFloat32 &&
+                out.scalar_type() == torch::kFloat16,
+                "buf_3d/norm_sq must be float32 and out must be float16");
+
     c10::cuda::CUDAGuard guard(buf_3d.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    const int B = static_cast<int>(buf_3d.size(0));
-    const int M = static_cast<int>(buf_3d.size(1));
-    const int N = static_cast<int>(buf_3d.size(2));
-    TORCH_CHECK(g_ptrs.numel() == B, "g_ptrs length must match batch size");
-    cudaMemsetAsync(norm_sq.data_ptr<float>(), 0, B * sizeof(float), stream);
+    const int64_t B64 = buf_3d.size(0);
+    const int64_t M64 = buf_3d.size(1);
+    const int64_t N64 = buf_3d.size(2);
+    TORCH_CHECK(B64 >= 0 && B64 <= 65535, "muon_pre_ns_ptr_cuda batch size must be in [0, 65535], got ", B64);
+    TORCH_CHECK(M64 >= 0 && M64 <= INT32_MAX && N64 >= 0 && N64 <= INT32_MAX,
+                "muon_pre_ns_ptr_cuda matrix dimensions exceed INT32_MAX");
+    const int B = static_cast<int>(B64);
+    const int M = static_cast<int>(M64);
+    const int N = static_cast<int>(N64);
+    TORCH_CHECK(g_ptrs.numel() == B64, "g_ptrs length must match batch size");
+    TORCH_CHECK(norm_sq.numel() >= B64, "norm_sq length must be >= batch size");
+    if (transposed) {
+        TORCH_CHECK(out.size(0) == B && out.size(1) == N && out.size(2) == M, "out shape mismatch (transposed)");
+    } else {
+        TORCH_CHECK(out.size(0) == B && out.size(1) == M && out.size(2) == N, "out shape mismatch");
+    }
+    if (B == 0 || M == 0 || N == 0) {
+        return;
+    }
+    C10_CUDA_CHECK(cudaMemsetAsync(norm_sq.data_ptr<float>(), 0, static_cast<size_t>(B) * sizeof(float), stream));
 
     const int64_t* ptrs = g_ptrs.data_ptr<int64_t>();
     float* bp = buf_3d.data_ptr<float>();
@@ -786,11 +873,34 @@ void muon_weight_update_cuda(
     bool has_wd,
     bool transposed
 ) {
+    TORCH_CHECK(own_3d.is_cuda() && upd_fp16.is_cuda(), "own_3d and upd_fp16 must be CUDA tensors");
+    TORCH_CHECK(own_3d.device() == upd_fp16.device(), "own_3d and upd_fp16 must be on the same CUDA device");
+    TORCH_CHECK(own_3d.dim() == 3 && upd_fp16.dim() == 3, "own_3d and upd_fp16 must be 3D tensors");
+    TORCH_CHECK(own_3d.is_contiguous() && upd_fp16.is_contiguous(), "own_3d and upd_fp16 must be contiguous");
+    TORCH_CHECK(own_3d.scalar_type() == torch::kFloat32 && upd_fp16.scalar_type() == torch::kFloat16,
+                "own_3d must be float32 and upd_fp16 must be float16");
+
     c10::cuda::CUDAGuard guard(own_3d.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    const int B = static_cast<int>(own_3d.size(0));
-    const int M = static_cast<int>(own_3d.size(1));
-    const int N = static_cast<int>(own_3d.size(2));
+    const int64_t B64 = own_3d.size(0);
+    const int64_t M64 = own_3d.size(1);
+    const int64_t N64 = own_3d.size(2);
+    TORCH_CHECK(B64 >= 0 && B64 <= 65535, "muon_weight_update_cuda batch size must be in [0, 65535], got ", B64);
+    TORCH_CHECK(M64 >= 0 && M64 <= INT32_MAX && N64 >= 0 && N64 <= INT32_MAX,
+                "muon_weight_update_cuda matrix dimensions exceed INT32_MAX");
+    const int B = static_cast<int>(B64);
+    const int M = static_cast<int>(M64);
+    const int N = static_cast<int>(N64);
+    if (transposed) {
+        TORCH_CHECK(upd_fp16.size(0) == B && upd_fp16.size(1) == N && upd_fp16.size(2) == M,
+                    "upd_fp16 shape mismatch (transposed)");
+    } else {
+        TORCH_CHECK(upd_fp16.size(0) == B && upd_fp16.size(1) == M && upd_fp16.size(2) == N,
+                    "upd_fp16 shape mismatch");
+    }
+    if (B == 0 || M == 0 || N == 0) {
+        return;
+    }
     float* ownp = own_3d.data_ptr<float>();
     const __half* updp = reinterpret_cast<const __half*>(upd_fp16.data_ptr());
     bool own_ok = (reinterpret_cast<uintptr_t>(ownp) & 15) == 0;
@@ -812,10 +922,26 @@ void muon_weight_update_ptr_cuda(
 ) {
     TORCH_CHECK(own_ptrs.is_cuda() && own_ptrs.scalar_type() == torch::kInt64 && own_ptrs.is_contiguous(),
                 "own_ptrs must be contiguous CUDA int64 tensor");
+    TORCH_CHECK(upd_fp16.is_cuda() && upd_fp16.dim() == 3 && upd_fp16.is_contiguous() &&
+                upd_fp16.scalar_type() == torch::kFloat16,
+                "upd_fp16 must be contiguous 3D CUDA float16 tensor");
+    TORCH_CHECK(own_ptrs.device() == upd_fp16.device(), "own_ptrs and upd_fp16 must be on the same CUDA device");
+
     c10::cuda::CUDAGuard guard(upd_fp16.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    const int B = static_cast<int>(upd_fp16.size(0));
-    TORCH_CHECK(own_ptrs.numel() == B, "own_ptrs length must match batch size");
+    const int64_t B64 = upd_fp16.size(0);
+    TORCH_CHECK(B64 >= 0 && B64 <= 65535, "muon_weight_update_ptr_cuda batch size must be in [0, 65535], got ", B64);
+    TORCH_CHECK(M >= 0 && N >= 0, "muon_weight_update_ptr_cuda matrix dimensions must be non-negative");
+    const int B = static_cast<int>(B64);
+    TORCH_CHECK(own_ptrs.numel() == B64, "own_ptrs length must match batch size");
+    if (transposed) {
+        TORCH_CHECK(upd_fp16.size(1) == N && upd_fp16.size(2) == M, "upd_fp16 shape mismatch (transposed)");
+    } else {
+        TORCH_CHECK(upd_fp16.size(1) == M && upd_fp16.size(2) == N, "upd_fp16 shape mismatch");
+    }
+    if (B == 0 || M == 0 || N == 0) {
+        return;
+    }
     const __half* updp = reinterpret_cast<const __half*>(upd_fp16.data_ptr());
     dispatch_weight_update_impl(
         PtrArrayBatch<float>{own_ptrs.data_ptr<int64_t>()},

@@ -244,6 +244,11 @@ std::shared_ptr<PoolReduceSet> pool_reduce_create(std::shared_ptr<Ctx> ctx, std:
   // Local checks first, agreed on before any collective step (a one-sided throw would strand the others).
   std::string err;
   try {
+    if (ctx->lsa_size < 2 || ctx->lsa_size > kPoolMaxLsa)
+      throw std::runtime_error("pool reduce requires 2 <= lsa_size <= " + std::to_string(kPoolMaxLsa) +
+                               " (got " + std::to_string(ctx->lsa_size) + ")");
+    if (ctx->world_size % ctx->lsa_size != 0)
+      throw std::runtime_error("pool reduce requires world_size divisible by lsa_size");
     s->cfg = pool_reduce_config(ctx->scaleout_size, reduce_slots);
     // The kernel maps rank -> (node, local) as (rank / lsa, rank % lsa): the communicator must be node-major.
     if (static_cast<int>(ctx->dev_comm.lsaRank) != ctx->rank % ctx->lsa_size)
@@ -280,8 +285,16 @@ std::shared_ptr<PoolReduceSet> pool_reduce_create(std::shared_ptr<Ctx> ctx, std:
   register_window(*ctx, &s->ctrl_base, s->ctrl_bytes, &s->ctrl_win, NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_STRICT_ORDERING,
                   stream);
   s->devs.resize(s->plans.size());
-  for (size_t i = 0; i < s->plans.size(); ++i) pool_region_upload(s->plans[i], s->devs[i], stream);
-  CUDA_CHECK(cudaStreamSynchronize(stream));
+  std::string upload_err;
+  try {
+    for (size_t i = 0; i < s->plans.size(); ++i) pool_region_upload(s->plans[i], s->devs[i], stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  } catch (const std::exception& e) {
+    upload_err = e.what();
+  }
+  if (!all_ok(*ctx, upload_err.empty(), stream))
+    throw std::runtime_error(upload_err.empty() ? std::string("pool_reduce_create upload failed on another rank")
+                                                : upload_err);
   // Single-node communicators have no GIN resources. As with pool broadcast,
   // Python's CPU control barrier provides registration readiness there.
   if (ctx->scaleout_size > 1) {
@@ -338,6 +351,11 @@ std::shared_ptr<PoolBcastSet> pool_bcast_create(std::shared_ptr<Ctx> ctx, std::s
   s->lsa_only = lsa_only;
   std::string err;
   try {
+    if (ctx->lsa_size < 2 || ctx->lsa_size > 64)
+      throw std::runtime_error("pool broadcast requires 2 <= lsa_size <= 64 (got " +
+                               std::to_string(ctx->lsa_size) + ")");
+    if (ctx->world_size % ctx->lsa_size != 0)
+      throw std::runtime_error("pool broadcast requires world_size divisible by lsa_size");
     s->cfg = pool_bcast_config(nodes);
     if (static_cast<int>(ctx->dev_comm.lsaRank) != ctx->rank % ctx->lsa_size)
       throw std::runtime_error("pool broadcast: communicator ranks are not node-major");
@@ -372,8 +390,16 @@ std::shared_ptr<PoolBcastSet> pool_bcast_create(std::shared_ptr<Ctx> ctx, std::s
   register_window(*ctx, &s->ctrl_base, s->ctrl_bytes, &s->ctrl_win, NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_STRICT_ORDERING,
                   stream);
   s->devs.resize(s->plans.size());
-  for (size_t i = 0; i < s->plans.size(); ++i) pool_bcast_upload(s->plans[i], s->devs[i], stream);
-  CUDA_CHECK(cudaStreamSynchronize(stream));
+  std::string upload_err;
+  try {
+    for (size_t i = 0; i < s->plans.size(); ++i) pool_bcast_upload(s->plans[i], s->devs[i], stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  } catch (const std::exception& e) {
+    upload_err = e.what();
+  }
+  if (!all_ok(*ctx, upload_err.empty(), stream))
+    throw std::runtime_error(upload_err.empty() ? std::string("pool_bcast_create upload failed on another rank")
+                                                : upload_err);
   // Single-node communicators have no GIN resources; Python's CPU control
   // barrier provides registration readiness there.
   if (nodes > 1) {

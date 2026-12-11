@@ -380,3 +380,125 @@ def test_batched_executor_cuda_full_csrc_e2e_parity(shape, contiguous_inputs):
                 atol=1e-4,
                 rtol=1e-4,
             )
+
+
+def test_unfused_nesterov_fp32_contiguous_grads_not_corrupted():
+    """Unfused Nesterov path must not overwrite contiguous FP32 input gradients in place."""
+    from types import SimpleNamespace
+
+    torch.manual_seed(11)
+    B, m, n = 3, 8, 12
+    grads_3d = torch.randn(B, m, n, dtype=torch.float32)
+    grads_orig = grads_3d.clone()
+    weights = [torch.randn(m, n, dtype=torch.float32) for _ in range(B)]
+    dps = [SimpleNamespace(_owned_data=w, _reduced_grad=grads_3d[i]) for i, w in enumerate(weights)]
+    state: dict = {}
+    executor = BatchedMuonExecutor()
+
+    # Step 1 (init momentum) and Step 2 (needs_mom_update=True)
+    for step_idx in range(2):
+        for i, dp in enumerate(dps):
+            dp._reduced_grad = grads_3d[i]
+        executor.step_bucket(
+            dps,
+            opt_state=state,
+            m0=m,
+            n0=n,
+            grad_dtype=torch.float32,
+            state_dtype=torch.float32,
+            owned_dtype=torch.float32,
+            device=torch.device("cpu"),
+            lr=0.01,
+            mu=0.9,
+            wd=0.0,
+            nesterov=True,
+            coefficients=DEFAULT_COEFFICIENTS,
+            restart_iterations=DEFAULT_RESTART_ITERATIONS,
+            deterministic=False,
+        )
+        assert torch.equal(grads_3d, grads_orig), f"step {step_idx} mutated input grad storage"
+
+
+def test_buf3d_cache_evicts_overlapping_dynamic_buckets():
+    """Dynamic bucket membership (e.g. sparse MoE) must evict stale overlapping _buf3d_cache entries."""
+    from types import SimpleNamespace
+
+    torch.manual_seed(17)
+    m, n = 8, 12
+    dps = [SimpleNamespace(_owned_data=torch.randn(m, n), _reduced_grad=None) for _ in range(4)]
+    state: dict = {}
+    executor = BatchedMuonExecutor()
+
+    subsets = [
+        [dps[0], dps[1], dps[2]],
+        [dps[0], dps[2], dps[3]],
+        [dps[1], dps[3]],
+        [dps[0], dps[1], dps[2], dps[3]],
+    ]
+    for subset in subsets:
+        for dp in subset:
+            dp._reduced_grad = torch.randn(m, n, dtype=torch.float32)
+        executor.step_bucket(
+            subset,
+            opt_state=state,
+            m0=m,
+            n0=n,
+            grad_dtype=torch.float32,
+            state_dtype=torch.float32,
+            owned_dtype=torch.float32,
+            device=torch.device("cpu"),
+            lr=0.01,
+            mu=0.9,
+            wd=0.0,
+            nesterov=True,
+            coefficients=DEFAULT_COEFFICIENTS,
+            restart_iterations=DEFAULT_RESTART_ITERATIONS,
+        )
+    # After the final superset bucket [0,1,2,3], all earlier overlapping subsets must be evicted.
+    assert len(executor._buf3d_cache) == 1
+
+
+def test_baddbmm_outofplace_edge_cases():
+    """baddbmm_outofplace handles K=0, beta=0, odd shapes, and unaligned sliced tensors."""
+    dev = torch.device("cuda", 0) if torch.cuda.is_available() else torch.device("cpu")
+    dt = torch.float16 if dev.type == "cuda" else torch.float32
+
+    # K = 0 with beta = 0 and beta = 2.0
+    C = torch.randn(3, 8, 8, device=dev, dtype=dt)
+    A = torch.empty(3, 8, 0, device=dev, dtype=dt)
+    B = torch.empty(3, 0, 8, device=dev, dtype=dt)
+    out0 = baddbmm_outofplace(C, A, B, beta=0.0, alpha=1.0)
+    assert torch.equal(out0, torch.zeros_like(C))
+    out2 = baddbmm_outofplace(C, A, B, beta=2.0, alpha=1.0)
+    torch.testing.assert_close(out2, C * 2.0)
+
+    # Odd matrix size + unaligned slice (R[1:] for odd 13x13 FP16 has 2-byte alignment)
+    R_full = torch.randn(5, 13, 13, device=dev, dtype=dt)
+    R = R_full[1:]
+    out = baddbmm_outofplace(R, R, R, beta=0.5, alpha=1.5)
+    ref = torch.baddbmm(R, R, R, beta=0.5, alpha=1.5)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
+def test_copy_in_tasks_cache_invalidates_on_inplace_storage_swap():
+    """MatrixParamGroup.copy_in_tasks must invalidate when _owned_data storage is swapped via .set_()."""
+    from types import SimpleNamespace
+    from dmuon._backends.fsdp2.matrix_group import MatrixParamGroup
+
+    src = torch.ones(16, dtype=torch.float32)
+    dst = torch.zeros(16, dtype=torch.float32)
+    unit = SimpleNamespace(_owned_data=src)
+    mg = MatrixParamGroup.__new__(MatrixParamGroup)
+    mg.copy_in = {"p": {(0, 0): ([dst], [unit])}}
+    mg._copy_in_task_cache = {}
+
+    tasks1 = mg.copy_in_tasks(0)
+    assert mg.copy_in_tasks(0) is tasks1  # cache hit
+
+    # Swap underlying storage in place via .set_() without changing Python object identity.
+    replacement = torch.full((16,), 7.0, dtype=torch.float32)
+    src.set_(replacement.untyped_storage(), 0, (16,), (1,))
+    tasks2 = mg.copy_in_tasks(0)
+    assert tasks2 is not tasks1
+    assert tasks2[0].source_1d.data_ptr() == replacement.data_ptr()
+

@@ -1188,13 +1188,29 @@ class DedicatedParamGroup:
                     and normal_work
                     and self.replicate_grads_enabled
                     and not getattr(self, "_pool_partial_pending", False)
+                    and not getattr(pool, "_native_reduce_this_step", False)
+                    and all(not p.uses_sharded_muon_forward() for p in normal_work)
                 ):
-                    prepared = {
-                        id(p): _get_grad_for_reduce(p, merge_accumulated=True).contiguous()
-                        for p in normal_work
-                    }
+                    prepared = {}
+                    for p in normal_work:
+                        raw_g = _get_grad_for_reduce(p, merge_accumulated=True)
+                        if not raw_g.is_contiguous():
+                            raw_g.record_stream(reduce_stream)
+                            raw_g = raw_g.contiguous()
+                        prepared[id(p)] = raw_g
                     pool_handled = pool.dispatch_reduce(normal_work, prepared)
                 if normal_work and not pool_handled:
+                    if pool is not None:
+                        pool._native_reduce_this_step = True
+                        if prepared is None:
+                            pool._release_steering_for_native(normal_work)
+                    pool_rt = pool.rt if pool is not None else None
+                    pool_g_lo = getattr(pool_rt, "ptr_g", 0) if pool_rt is not None else 0
+                    pool_g_hi = (
+                        pool_g_lo + int(pool_rt.pool_g.nbytes)
+                        if (pool_rt is not None and getattr(pool_rt, "pool_g", None) is not None)
+                        else 0
+                    )
                     with dist._coalescing_manager(group=dp_group, device=self.device):
                         for p in normal_work:
                             if p._accumulated_grad is not None:
@@ -1203,7 +1219,17 @@ class DedicatedParamGroup:
                                 prepared[id(p)] if prepared is not None
                                 else _get_grad_for_reduce(p, merge_accumulated=True)
                             )
-                            grad = grad.contiguous()
+                            if pool_g_lo and pool_g_lo <= grad.data_ptr() < pool_g_hi:
+                                # Keep the steered tensor in g_live until on_drain() waits reduce_stream,
+                                # and clone out of pool_g so native _pending_reduce never aliases pool_g.
+                                if pool is not None:
+                                    pool.inflight.append(grad)
+                                grad = grad.contiguous() if not grad.is_contiguous() else grad.clone()
+                                if pool_g_lo <= grad.data_ptr() < pool_g_hi:
+                                    grad = grad.clone()
+                            elif not grad.is_contiguous():
+                                grad.record_stream(reduce_stream)
+                                grad = grad.contiguous()
                             grad.record_stream(reduce_stream)
                             dist.reduce(
                                 grad,

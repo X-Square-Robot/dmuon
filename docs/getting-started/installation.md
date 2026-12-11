@@ -12,7 +12,7 @@
 
 | Target Platform | Command | Included Accelerators |
 |---|---|---|
-| **CUDA SM80** (A100 / A800) | `pip install -e ".[syrk]" --no-build-isolation` | CuteDSL SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` |
+| **CUDA SM80** (A100 / A800) | `pip install -e ".[syrk]" --no-build-isolation` | CuteDSL SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` + `_baddbmm_lt_cuda` + `_muon_fused_cuda` |
 | **CUDA SM90+** (H100 / H200) | `pip install -e ".[quack]" --no-build-isolation` | Quack SYRK + `_fast_clip_cuda` + `_layout_copy_cuda` + `_baddbmm_lt_cuda` + `_muon_fused_cuda` + `_pool_steer` (PyTorch ≥ 2.8) + `_comm_cuda` (if NCCL ≥ 2.30.4 with `nccl_device.h` is present) |
 | **Ascend 950DT** (experimental) | `DMUON_BUILD_CUDA=0 pip install -e . --no-build-isolation` | Native NPU/HCCL + optional upstream TileLang v0.1.15 |
 | **Pure Python / CPU / Dev** | `pip install -e .` (or `pip install -e ".[dev]"`) | Pure PyTorch fallbacks (zero native compilation) |
@@ -57,14 +57,16 @@ Example output on an SM90 GPU with all native extensions loaded:
     "cublas_always_available": True,
     "fast_clip_cuda": True,
     "layout_copy_cuda": True,
+    "baddbmm_lt_cuda": True,
+    "muon_fused_cuda": True,
     "pool_steer": True,
     "comm_cuda": True,
 }
 ```
 
-Each native extension flag (`fast_clip_cuda`, `layout_copy_cuda`, `pool_steer`,
-`comm_cuda`) verifies that the compiled extension actually loads against your
-active PyTorch and NCCL libraries.
+Each native extension flag (`fast_clip_cuda`, `layout_copy_cuda`, `baddbmm_lt_cuda`,
+`muon_fused_cuda`, `pool_steer`, `comm_cuda`) verifies that the compiled extension
+actually loads against your active PyTorch and NCCL libraries.
 
 ---
 
@@ -84,6 +86,11 @@ extensions in one pass:
 - **`dmuon._layout_copy_cuda`**: batched parameter layout conversion and dtype
   casting at wrapping boundaries. See
   [Matrix Layouts](../guides/matrix-layouts.md#build-and-backends).
+- **`dmuon._baddbmm_lt_cuda`**: out-of-place strided-batched `cublasLtMatmul`
+  for Batched Gram Newton-Schulz (runtime toggle: `DMUON_BADDBMM_LT=0`).
+- **`dmuon._muon_fused_cuda`**: fused Pre-NS and Post-NS CUDA kernels for
+  Batched Gram Newton-Schulz (runtime toggles: `DMUON_BATCHED_NS=0`,
+  `DMUON_MUON_FUSED=0`).
 - **`dmuon._pool_steer`**: CUDA caching allocator wrapper for symmetric-pool
   gradient steering (built automatically on PyTorch ≥ 2.8; skipped cleanly on
   other PyTorch versions).

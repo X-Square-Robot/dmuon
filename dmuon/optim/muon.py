@@ -1495,7 +1495,7 @@ class Muon(Optimizer):
         if has_pool_runtimes:
             from dmuon._pool import notify_optimizer_step
 
-            notify_optimizer_step()
+            notify_optimizer_step(self._comm_ctx)
         return loss
 
     def _step_muon_and_dispatch_groups_async(self) -> None:
@@ -1706,7 +1706,13 @@ class Muon(Optimizer):
                         continue
                     gt = dp._reduced_grad
                     own = dp._owned_data
-                    if gt.device.type != "cuda" or own is None or gt.numel() == 0:
+                    if (
+                        gt.device.type != "cuda"
+                        or own is None
+                        or own.device != gt.device
+                        or gt.ndim < 1
+                        or gt.numel() == 0
+                    ):
                         continue
                     m0 = int(gt.shape[0])
                     n0 = int(gt.numel() // m0)
@@ -1714,7 +1720,7 @@ class Muon(Optimizer):
                     key = (m0, n0, gt.dtype, st_dtype, own.dtype, gt.device)
                     buckets.setdefault(key, []).append(dp)
 
-                has_syrk = self._ns.kernel.value in ("quack", "cute_sm80")
+                has_syrk = getattr(getattr(ns, "kernel", None), "value", None) in ("quack", "cute_sm80")
                 executor = getattr(self, "_batched_ns_executor", None)
                 for (m0, n0, g_dtype, st_dtype, own_dtype, dev), bucket in buckets.items():
                     if not should_batch_bucket(m0, n0, len(bucket), has_specialized_syrk=has_syrk):
@@ -1737,9 +1743,9 @@ class Muon(Optimizer):
                         mu=mu,
                         wd=wd,
                         nesterov=self._nesterov,
-                        coefficients=self._ns.coefficients,
-                        restart_iterations=self._ns.restart_iterations,
-                        deterministic=self._ns.deterministic,
+                        coefficients=ns.coefficients,
+                        restart_iterations=ns.restart_iterations,
+                        deterministic=getattr(ns, "_explicit_deterministic", False),
                         profile_start=self._profile_event_start,
                         profile_end=self._profile_event_end,
                     )
@@ -2015,7 +2021,7 @@ class Muon(Optimizer):
         ):
             from dmuon._pool import notify_zero_grad
 
-            notify_zero_grad()
+            notify_zero_grad(self._comm_ctx)
         for p in self._fsdp_params:
             if set_to_none:
                 p.grad = None
