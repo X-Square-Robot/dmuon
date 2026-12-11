@@ -5,9 +5,13 @@ from .runtime import (  # noqa: F401
     DISABLED,
     READY,
     before_optimizer_step,
+    end_backward,
+    maybe_activate,
     maybe_attach,
     notify_optimizer_step,
     notify_zero_grad,
+    on_forward_hook,
     requested,
     runtime_of,
+    runtimes_of,
 )

@@ -24,6 +24,7 @@ rank-consistent gate history to retain native reduction semantics.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import weakref
 from collections import Counter
@@ -43,6 +44,7 @@ READY, ACTIVE, DISABLED = "ready", "active", "disabled"
 _optimizer_steps = [0]
 _parameter_ids = count()
 _layer_ids = count()
+_steer_group_ids = count()
 _runtimes: "weakref.WeakSet[PoolRuntime]" = weakref.WeakSet()
 _warned: set[str] = set()
 
@@ -116,11 +118,54 @@ def _group_metadata(pool_group):
         units.append((name, tuple(p._orig_size), int(p.owner_shard), int(p.owner_replicate),
                       str(p._grad_dtype), str(p._master_dtype)))
     return (str(getattr(pool_group.group, "_debug_name", "")), tuple(units),
-            tuple(pool_group.bcast_table()))
+            tuple(pool_group.bcast_table()), pool_group.grad_reduce_op, pool_group.grad_scale)
 
 
 def runtime_of(comm_ctx) -> Optional["PoolRuntime"]:
     return getattr(comm_ctx, "_dmuon_pool_runtime", None)
+
+
+def runtimes_of(comm_ctx) -> tuple["PoolRuntime", ...]:
+    """All ``PoolRuntime`` instances attached to ``comm_ctx`` (one per ownership domain)."""
+    runtimes = getattr(comm_ctx, "_dmuon_pool_runtimes", None)
+    if runtimes:
+        return tuple(runtimes.values())
+    rt = getattr(comm_ctx, "_dmuon_pool_runtime", None)
+    return (rt,) if rt is not None else ()
+
+
+def on_forward_hook(comm_ctx) -> None:
+    """Coordinate lazy activation and single-shot microbatch reset across all runtimes on ``comm_ctx``."""
+    rts = runtimes_of(comm_ctx)
+    if not rts or torch.cuda.is_current_stream_capturing():
+        return
+    for rt in rts:
+        if rt.state == READY:
+            rt._activate()
+    if any(rt.need_begin for rt in rts):
+        ext_begun = False
+        for rt in rts:
+            rt.need_begin = False
+            if rt.state == DISABLED:
+                continue
+            rt.microbatches += 1
+            for g in rt.groups:
+                g.mb_reset()
+            if not ext_begun and rt.state == ACTIVE and rt.ext is not None:
+                rt.ext.begin_microbatch()
+                ext_begun = True
+
+
+def end_backward(comm_ctx) -> None:
+    """Finish backward across every ``PoolRuntime`` attached to ``comm_ctx``."""
+    for rt in runtimes_of(comm_ctx):
+        rt.end_backward()
+
+
+def maybe_activate(comm_ctx) -> None:
+    """Ensure every ``PoolRuntime`` attached to ``comm_ctx`` has activated."""
+    for rt in runtimes_of(comm_ctx):
+        rt.maybe_activate()
 
 
 _SCALE_NODES = 32
@@ -144,10 +189,10 @@ def _ineligible(group):
         return "no owner-broadcast parameters"
     if group._dp_group is None or group._dp_group.size() <= 1:
         return "no data-parallel group"
-    if getattr(group, "_grad_reduce_op", "avg") != "avg":
-        return "AVG gradient reduction required"
-    if float(getattr(group, "_grad_scale", 1.0)) != 1.0:
-        return "unit grad_scale required"
+    if getattr(group, "_grad_reduce_op", "avg") not in ("avg", "sum"):
+        return "AVG or SUM gradient reduction required"
+    if not math.isfinite(float(getattr(group, "_grad_scale", 1.0))):
+        return "finite grad_scale required"
     if torch.cuda.get_device_capability(group.device)[0] < 9:
         return "SM90 or newer required"
     params = [p for p in group.params if not p.uses_sharded_adamw() and not p.uses_sharded_muon_forward()]
@@ -177,17 +222,21 @@ def maybe_attach(group) -> Optional["PoolGroup"]:
         if hasattr(group, "_effective_replicate_group")
         else getattr(group.comm_ctx, "replicate_group", None)
     )
-    rt = runtime_of(group.comm_ctx)
+    key = (id(group._dp_group), id(eff_rep))
+    runtimes = getattr(group.comm_ctx, "_dmuon_pool_runtimes", None)
+    if runtimes is None:
+        runtimes = {}
+        group.comm_ctx._dmuon_pool_runtimes = runtimes
+    rt = runtimes.get(key)
     if rt is None:
         rt = PoolRuntime(group.comm_ctx, group._dp_group, group.device, replicate_group=eff_rep)
-        group.comm_ctx._dmuon_pool_runtime = rt
+        runtimes[key] = rt
+        if getattr(group.comm_ctx, "_dmuon_pool_runtime", None) is None:
+            group.comm_ctx._dmuon_pool_runtime = rt
     available = torch.tensor([int(rt.state != DISABLED)], device=group.device, dtype=torch.int32)
     dist.all_reduce(available, op=dist.ReduceOp.MIN, group=rt.comm_group)
     if not int(available.item()):
         rt._disable("pool extension unavailable on some rank")
-        return None
-    if rt.dp_group is not group._dp_group or rt.replicate_group is not eff_rep:
-        _warn_once(f"dpg:{name}", f"dmuon pool: group '{name}' uses a different ownership domain; stock path")
         return None
     return rt.attach(group)
 
@@ -257,7 +306,8 @@ class PoolRuntime:
             self.ext = load()
             if not self.ext.install():
                 raise RuntimeError("the CUDA caching allocator was replaced by another wrapper")
-            self.ext.set_mode(0)
+            if not any(r.state == ACTIVE for r in _runtimes):
+                self.ext.set_mode(0)
         except Exception as exc:  # noqa: BLE001 - any failure means stock path everywhere
             self.state = DISABLED
             if strict_requested():
@@ -452,7 +502,7 @@ class PoolRuntime:
         self.active_fwd_depth = max(1, int(p_spec[2]) - 1)
         self.peaks = {"p": p_bytes, "g": g_bytes, "window": win_bytes}
         pids = [pid for g in self.groups for pid in g.pid.values()]
-        gidxs = [g.gidx for g in self.groups]
+        gidxs = [g.steer_gidx for g in self.groups]
         self._signature_cleanup = weakref.finalize(self, _forget_signatures, self.ext, pids, gidxs)
         n_kernel = 0
         if use_kernel:
@@ -550,14 +600,22 @@ class PoolRuntime:
         return not any(live[i] < hi and lo < live[i] + live[i + 1] for i in range(0, len(live), 2))
 
     def live_ranges_rel(self) -> list[tuple[int, int]]:
-        """Window-local byte ranges inside pool_g of steered tensors that are still alive."""
+        """Window-local byte ranges inside this runtime's pool_g of steered tensors that are still alive."""
         live = self.ext.live_ranges()
-        return [(live[i] - self.ptr_g, live[i] - self.ptr_g + live[i + 1]) for i in range(0, len(live), 2)]
+        p_lo = self.ptr_g
+        p_hi = p_lo + (self.pool_g.nbytes() if self.pool_g is not None else 0)
+        out: list[tuple[int, int]] = []
+        for i in range(0, len(live), 2):
+            a, n = live[i], live[i + 1]
+            if a >= p_lo and a + n <= p_hi:
+                out.append((a - p_lo, a - p_lo + n))
+        return out
 
     def _disable(self, why: str) -> None:
         self.state = DISABLED
         if getattr(self, "ext", None) is not None:
-            self.ext.set_mode(0)
+            if not any(r is not self and r.state == ACTIVE for r in _runtimes):
+                self.ext.set_mode(0)
         if strict_requested():
             raise RuntimeError(
                 f"DMUON_POOL=strict: {why}. "
@@ -588,7 +646,14 @@ class PoolGroup:
 
     def __init__(self, rt: PoolRuntime, group, gidx: int) -> None:
         self.rt, self.group, self.gidx = rt, group, gidx
+        self.steer_gidx = next(_steer_group_ids)
         self.signature_layer = next(_layer_ids)
+        self.grad_reduce_op = str(getattr(group, "_grad_reduce_op", "avg"))
+        self.grad_scale = float(getattr(group, "_grad_scale", 1.0))
+        if self.grad_reduce_op == "sum":
+            self.kernel_scale = self.grad_scale
+        else:
+            self.kernel_scale = self.grad_scale * float(rt.grad_scale)
         esize = torch.empty((), dtype=group._comm_dtype).element_size()
         self.esize = esize
         self.parameter_buffers = list(group._packed_buf_by_owner.values())
@@ -754,7 +819,7 @@ class PoolGroup:
         self.release_event = None
         pids = [self.pid[id(p)] for p in self.params
                 if getattr(p, "matrix_parent", None) is None and p._unsharded_param.grad is None]
-        rt.ext.set_group_base(self.gidx, lo)
+        rt.ext.set_group_base(getattr(self, "steer_gidx", self.gidx), lo)
         rt.ext.arm(pids, True)
         self.armed = pids
 
@@ -802,7 +867,7 @@ class PoolGroup:
         pid = self.pid[id(p)]
         if key:
             rt.ext.remove_steer(pid)
-            rt.ext.add_steer_group(*key, self.gidx, self.goff[id(p)], pid, rt.pool_g)
+            rt.ext.add_steer_group(*key, getattr(self, "steer_gidx", self.gidx), self.goff[id(p)], pid, rt.pool_g)
             rt.stats["relearned" if relearn else "learned"] += 1
         else:
             rt.stats["unsteerable"] += 1
@@ -864,16 +929,18 @@ class PoolGroup:
         if self.armed:
             rt.ext.arm(self.armed, False)
             self.armed = []
+        reduce_op = dist.ReduceOp.SUM if self.grad_reduce_op == "sum" else dist.ReduceOp.AVG
         with dist._coalescing_manager(group=dp_group, device=group.device):
             for p, inp in items:
                 dist.reduce(
                     inp,
                     dst=group._global_owner_ranks[p.owner_rank],
-                    op=dist.ReduceOp.AVG,
+                    op=reduce_op,
                     group=dp_group,
                 )
         for p, _ in items:
             self._clear_grad(p)
+        scale = self.grad_scale
         for p, inp in items:
             if not p.is_owner:
                 continue
@@ -882,12 +949,18 @@ class PoolGroup:
                 gid = id(p)
                 if gid in self.woff:
                     win = rt.window_view(self.woff[gid], self.gbytes[gid], inp.dtype, p._orig_size)
-                    win.copy_(res)
+                    if scale != 1.0:
+                        torch.mul(res, scale, out=win)
+                    else:
+                        win.copy_(res)
                     p._reduced_grad = win
                 else:
-                    p._reduced_grad = res.clone()
+                    p._reduced_grad = res.mul(scale) if scale != 1.0 else res.clone()
             else:
-                p._reduced_grad.add_(res)
+                if scale != 1.0:
+                    p._reduced_grad.add_(res, alpha=scale)
+                else:
+                    p._reduced_grad.add_(res)
         rt.stats["reduced_params"] += len(items)
         rt.stats["slot_hits"] += hits
         rt.stats["slot_misses"] += len(items) - hits
@@ -934,7 +1007,7 @@ class PoolGroup:
             self.armed = []
         for p in normal_work:
             self._clear_grad(p)
-        rt.pr.run(self.region, base, self.accumulate, rt.grad_scale)
+        rt.pr.run(self.region, base, self.accumulate, self.kernel_scale)
         for p in self.params:
             if p.is_owner and p._reduced_grad is None:
                 if self.accumulate:
@@ -995,7 +1068,7 @@ class PoolGroup:
             rt.ext.arm(self.armed, False)
             self.armed = []
         if rt.state == ACTIVE and rt.ext is not None:
-            rt.ext.set_group_base(self.gidx, 0)
+            rt.ext.set_group_base(getattr(self, "steer_gidx", self.gidx), 0)
         if self.g_lease is not None or self.g_divert is not None:
             ev = self.release_event
             if ev is None:

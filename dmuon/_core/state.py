@@ -167,9 +167,14 @@ class DedicatedState:
         """
         if getattr(self.comm_ctx, "_parameter_retention_cleanup_error", None) is not None:
             self.comm_ctx.assert_no_parameter_retention("model forward")
-        runtime = getattr(self.comm_ctx, "_dmuon_pool_runtime", None)
-        if runtime is not None and not _is_backward_pass():
-            runtime.on_forward_hook()
+        has_pool_runtimes = bool(
+            getattr(self.comm_ctx, "_dmuon_pool_runtimes", None)
+            or getattr(self.comm_ctx, "_dmuon_pool_runtime", None) is not None
+        )
+        if has_pool_runtimes and not _is_backward_pass():
+            from dmuon._pool import on_forward_hook as _pool_on_forward_hook
+
+            _pool_on_forward_hook(self.comm_ctx)
         pool = getattr(self.group, "_pool", None)
         if pool is not None:
             pool.mark_layer()
@@ -199,8 +204,16 @@ class DedicatedState:
             if not next_groups and self._next_group is not None:
                 next_groups = [self._next_group]
             depth = max(0, int(getattr(self.comm_ctx, "forward_prefetch_depth", 1)))
-            if runtime is not None and runtime.active_fwd_depth is not None:
-                depth = min(depth, runtime.active_fwd_depth)
+            if has_pool_runtimes:
+                from dmuon._pool import runtimes_of as _pool_runtimes_of
+
+                active_depths = [
+                    rt.active_fwd_depth
+                    for rt in _pool_runtimes_of(self.comm_ctx)
+                    if rt.active_fwd_depth is not None
+                ]
+                if active_depths:
+                    depth = min(depth, min(active_depths))
             for prefetch_idx, group in enumerate(next_groups[:depth]):
                 group.unshard(  # no-op if already unsharded
                     prefetch=True,
@@ -402,9 +415,13 @@ def _root_post_backward_final_callback(comm_ctx: DedicatedCommContext) -> None:
             for state in comm_ctx.all_states:
                 state.group.wait_for_reduce()
         comm_ctx.last_reduced_group = None
-        runtime = getattr(comm_ctx, "_dmuon_pool_runtime", None)
-        if runtime is not None:
-            runtime.end_backward()
+        if (
+            getattr(comm_ctx, "_dmuon_pool_runtimes", None)
+            or getattr(comm_ctx, "_dmuon_pool_runtime", None) is not None
+        ):
+            from dmuon._pool import end_backward as _pool_end_backward
+
+            _pool_end_backward(comm_ctx)
     finally:
         comm_ctx._in_root_post_backward = False
         comm_ctx.post_backward_final_callback_queued = False

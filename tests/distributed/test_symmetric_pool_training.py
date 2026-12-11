@@ -99,6 +99,30 @@ def collectives(device):
                           'exact_oracle': True}), flush=True)
 
 
+class DenseSub(nn.Module):
+    def __init__(self, hidden=64):
+        super().__init__()
+        self.qkv_proj = nn.Linear(hidden, 3 * hidden, bias=False)
+        self.out_proj = nn.Linear(hidden, hidden, bias=False)
+
+    def forward(self, z):
+        q, k, v = self.qkv_proj(z).chunk(3, dim=-1)
+        return self.out_proj(q.sigmoid() * k + v)
+
+
+class ExpertSub(nn.Module):
+    def __init__(self, hidden=64, intermediate=128):
+        super().__init__()
+        self.gate_up_proj = nn.Parameter(torch.randn(3, 2 * intermediate, hidden) * .02)
+        self.down_proj = nn.Parameter(torch.randn(3, hidden, intermediate) * .02)
+
+    def forward(self, z, routing):
+        gu = torch.einsum('bth,eih->btei', z, self.gate_up_proj)
+        gate, up = gu.chunk(2, dim=-1)
+        experts = torch.einsum('btei,ehi->bteh', torch.nn.functional.silu(gate) * up, self.down_proj)
+        return (experts * routing.to(experts.dtype).unsqueeze(-1)).sum(-2)
+
+
 class Block(nn.Module):
     def __init__(self, mode, hidden=64, intermediate=128):
         super().__init__()
@@ -107,6 +131,10 @@ class Block(nn.Module):
         if mode == 'moe':
             self.gate_up_proj = nn.Parameter(torch.randn(3, 2 * intermediate, hidden) * .02)
             self.down_proj = nn.Parameter(torch.randn(3, hidden, intermediate) * .02)
+            self.router = nn.Linear(hidden, 3, bias=False)
+        elif mode == 'moe_ep2':
+            self.attn = DenseSub(hidden)
+            self.experts = ExpertSub(hidden, intermediate)
             self.router = nn.Linear(hidden, 3, bias=False)
         else:
             self.qkv_proj = nn.Linear(hidden, 3 * hidden, bias=False)
@@ -123,6 +151,10 @@ class Block(nn.Module):
             scores, indices = self.router(z).float().topk(2, dim=-1)
             routing = torch.zeros_like(self.router(z).float()).scatter(-1, indices, scores.softmax(-1))
             y = (experts * routing.to(experts.dtype).unsqueeze(-1)).sum(-2)
+        elif self.mode == 'moe_ep2':
+            scores, indices = self.router(z).float().topk(2, dim=-1)
+            routing = torch.zeros_like(self.router(z).float()).scatter(-1, indices, scores.softmax(-1))
+            y = self.attn(z) + self.experts(z, routing)
         else:
             qkv = self.qkv_proj(z)
             if self.mode == 'interleaved':
@@ -160,7 +192,17 @@ class Model(nn.Module):
 
 def train(args, device):
     world, rank = dist.get_world_size(), dist.get_rank()
-    if args.hsdp:
+    domains = None
+    if args.mode == 'moe_ep2':
+        assert world >= 4 and world % 2 == 0, f'moe_ep2 requires even world >= 4, got {world}'
+        mesh = init_device_mesh('cuda', (world // 2, 2), mesh_dim_names=('dp', 'ep'))
+        shard = mesh['dp', 'ep']._flatten()
+        replicate = None
+        domains = {
+            'dense': dmuon.OwnershipDomain('dense', shard_mesh=shard, grad_scale=1.0),
+            'expert': dmuon.OwnershipDomain('expert', shard_mesh=mesh['dp'], grad_scale=0.5),
+        }
+    elif args.hsdp:
         mesh = init_device_mesh('cuda', (2, world // 2), mesh_dim_names=('replicate', 'shard'))
         shard, replicate = mesh['shard'], mesh['replicate']
     else:
@@ -175,17 +217,25 @@ def train(args, device):
             result = {'route': 'sharded_adamw'}
         if args.mode == 'interleaved' and name.endswith('qkv_proj.weight'):
             result['matrix_layout'] = MatrixLayout.view(4, 3, 16, 64).permute(1, 0, 2, 3).reshape(3, 64, 64)
-        if args.mode == 'moe' and name.endswith('gate_up_proj'):
+        if args.mode in ('moe', 'moe_ep2') and name.endswith('gate_up_proj'):
             inter = param.shape[1] // 2
             result['matrix_layout'] = MatrixLayout.view(3, 2, inter, 64)
-        if args.mode == 'moe' and name.endswith('down_proj'):
+        if args.mode in ('moe', 'moe_ep2') and name.endswith('down_proj'):
             inter = param.shape[2]
             result['matrix_layout'] = MatrixLayout.view(3, 64, inter)
+        if args.mode == 'moe_ep2':
+            result['domain'] = 'expert' if '.experts.' in name else 'dense'
         return result
 
-    dmuon.dedicate_params(model, shard, replicate_mesh=replicate,
-                         predicate=lambda _n, p: p.requires_grad, compute_dtype=torch.bfloat16,
-                         param_policy_fn=policy, hook_boundary_predicate=lambda m: isinstance(m, Block))
+    hook_pred = (lambda m: isinstance(m, (Block, DenseSub, ExpertSub))) if args.mode == 'moe_ep2' else (lambda m: isinstance(m, Block))
+    if domains is not None:
+        dmuon.dedicate_params(model, domains=domains, default_domain='dense',
+                             predicate=lambda _n, p: p.requires_grad, compute_dtype=torch.bfloat16,
+                             param_policy_fn=policy, hook_boundary_predicate=hook_pred)
+    else:
+        dmuon.dedicate_params(model, shard, replicate_mesh=replicate,
+                             predicate=lambda _n, p: p.requires_grad, compute_dtype=torch.bfloat16,
+                             param_policy_fn=policy, hook_boundary_predicate=hook_pred)
     optimizer = dmuon.Muon(model, lr=.002, adamw_lr=.0001, momentum=.9, ns_steps=5,
                            first_step_progress_log=False, replicate_async=True,
                            forward_prefetch_depth=args.prefetch_depth)
@@ -239,30 +289,40 @@ def train(args, device):
                     assert torch.isfinite(model(ex)).all()
     group_module._get_grad_for_reduce = original_get_grad
     state = dmuon.get_model_state_dict(model, rank0_only=False)
-    runtime = getattr(model._dedicated_comm_ctx, '_dmuon_pool_runtime', None)
+    from dmuon._pool import runtimes_of
+
+    rts = runtimes_of(model._dedicated_comm_ctx)
+    runtime = rts[0] if rts else None
     stats = runtime.summary() if runtime is not None else {'state': 'native'}
+    domain_stats = [rt.summary() for rt in rts]
     if os.environ.get('DMUON_POOL', '0').strip().lower() in ('1', 'strict'):
-        assert stats['state'] == 'active', stats
-        if not args.hsdp and not args.native_transports:
-            assert stats.get('bcast_kernel_calls', 0) > 0, stats
-        if not args.replicate_gated and not args.native_transports:
-            assert stats.get('kernel_calls', 0) > 0, stats
+        if args.mode == 'moe_ep2':
+            assert len(rts) == 2, f'expected 2 pool runtimes for moe_ep2 (dense + expert), got {len(rts)}'
+        for st in domain_stats:
+            assert st['state'] == 'active', st
+            if not args.hsdp and not args.native_transports:
+                assert st.get('bcast_kernel_calls', 0) > 0, st
+            if not args.replicate_gated and not args.native_transports:
+                assert st.get('kernel_calls', 0) > 0, st
     torch.cuda.synchronize()
     output = Path(args.output)
-    output.mkdir(parents=True, exist_ok=True)
+    if rank == 0:
+        output.mkdir(parents=True, exist_ok=True)
+    dist.barrier()
     torch.save({'weights': state, 'grads': grads, 'losses': losses, 'stats': stats,
-                'local_inputs': local_inputs}, output / f'rank{rank}.pt')
+                'domain_stats': domain_stats, 'local_inputs': local_inputs}, output / f'rank{rank}.pt')
     if rank == 0:
         print(json.dumps({'status': 'pass', 'mode': args.mode, 'hsdp': args.hsdp,
                           'no_sync': args.no_sync, 'recompute': args.recompute,
-                          'replicate_gated': args.replicate_gated, 'stats': stats}), flush=True)
+                          'replicate_gated': args.replicate_gated, 'stats': stats,
+                          'domain_stats': domain_stats}), flush=True)
 
 
 def main():
     faulthandler.dump_traceback_later(45, repeat=True)
     parser = argparse.ArgumentParser()
     parser.add_argument('--collectives', action='store_true')
-    parser.add_argument('--mode', choices=['dense', 'interleaved', 'moe'], default='dense')
+    parser.add_argument('--mode', choices=['dense', 'interleaved', 'moe', 'moe_ep2'], default='dense')
     parser.add_argument('--hsdp', action='store_true')
     parser.add_argument('--recompute', action='store_true')
     parser.add_argument('--no-sync', action='store_true')

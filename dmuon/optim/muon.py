@@ -1412,9 +1412,14 @@ class Muon(Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
-        pool_runtime = getattr(self._comm_ctx, "_dmuon_pool_runtime", None)
-        if pool_runtime is not None:
-            pool_runtime.maybe_activate()
+        has_pool_runtimes = bool(
+            getattr(self._comm_ctx, "_dmuon_pool_runtimes", None)
+            or getattr(self._comm_ctx, "_dmuon_pool_runtime", None) is not None
+        )
+        if has_pool_runtimes:
+            from dmuon._pool import maybe_activate as _pool_maybe_activate
+
+            _pool_maybe_activate(self._comm_ctx)
         self._profile_begin_step()
         first_step_started_at = self._first_step_progress_begin()
         use_group_prepare_prefetch = self._replicate_async
@@ -1487,7 +1492,7 @@ class Muon(Optimizer):
             self._first_step_progress_end(first_step_started_at, failed=True)
             raise
         self._first_step_progress_end(first_step_started_at)
-        if pool_runtime is not None:
+        if has_pool_runtimes:
             from dmuon._pool import notify_optimizer_step
 
             notify_optimizer_step()
@@ -2004,7 +2009,10 @@ class Muon(Optimizer):
         self._assert_no_parameter_retention("Muon.zero_grad")
         self._grads_ready = False
         self._last_muon_grad_clip_stats = None
-        if getattr(self._comm_ctx, "_dmuon_pool_runtime", None) is not None:
+        if (
+            getattr(self._comm_ctx, "_dmuon_pool_runtimes", None)
+            or getattr(self._comm_ctx, "_dmuon_pool_runtime", None) is not None
+        ):
             from dmuon._pool import notify_zero_grad
 
             notify_zero_grad()

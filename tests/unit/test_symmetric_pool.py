@@ -396,7 +396,7 @@ def test_setup_nccl_sdk_discovery(monkeypatch, tmp_path):
     assert mod._discover_nccl_sdk(str(sdk)) == (sdk / 'include', sdk / 'lib')
 
 
-def test_ineligible_rejects_non_default_ownership_domain_reduce_semantics(monkeypatch):
+def test_ineligible_ownership_domain_reduce_semantics(monkeypatch):
     from dmuon._pool.runtime import _ineligible
 
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda _dev: (9, 0))
@@ -413,10 +413,16 @@ def test_ineligible_rejects_non_default_ownership_domain_reduce_semantics(monkey
     assert _ineligible(base_group) is None
 
     sum_group = SimpleNamespace(**{**base_group.__dict__, '_grad_reduce_op': 'sum'})
-    assert _ineligible(sum_group) == 'AVG gradient reduction required'
+    assert _ineligible(sum_group) is None
 
     scaled_group = SimpleNamespace(**{**base_group.__dict__, '_grad_scale': 0.5})
-    assert _ineligible(scaled_group) == 'unit grad_scale required'
+    assert _ineligible(scaled_group) is None
+
+    bad_op_group = SimpleNamespace(**{**base_group.__dict__, '_grad_reduce_op': 'min'})
+    assert _ineligible(bad_op_group) == 'AVG or SUM gradient reduction required'
+
+    bad_scale_group = SimpleNamespace(**{**base_group.__dict__, '_grad_scale': float('nan')})
+    assert _ineligible(bad_scale_group) == 'finite grad_scale required'
 
 
 def test_setup_build_cuda_master_switch(monkeypatch):
@@ -486,3 +492,114 @@ def test_setup_validate_nccl_sdk_multiarch(tmp_path):
 
     res = mod._validate_nccl_sdk(tmp_path)
     assert res == (inc, libdir)
+
+
+def test_multi_domain_pool_runtime_isolation_and_single_microbatch_reset():
+    """Multiple ownership domains share one comm_ctx without colliding on gidx, live_ranges, or begin_microbatch."""
+    from types import SimpleNamespace
+    import dmuon._pool.runtime as pr
+
+    class FakeExt:
+        def __init__(self):
+            self.begin_calls = 0
+            self.modes = []
+            self.live = [1000, 64, 5000, 128]
+
+        def begin_microbatch(self):
+            self.begin_calls += 1
+
+        def live_ranges(self):
+            return list(self.live)
+
+        def set_mode(self, m):
+            self.modes.append(m)
+
+    ext = FakeExt()
+    comm_ctx = SimpleNamespace()
+
+    def make_rt(ptr_g, nbytes):
+        rt = PoolRuntime.__new__(PoolRuntime)
+        rt.comm_ctx = comm_ctx
+        rt.state = pr.ACTIVE
+        rt.need_begin = True
+        rt.microbatches = 0
+        rt.groups = [SimpleNamespace(mb_reset=lambda: None, end_backward=lambda: None)]
+        rt.ext = ext
+        rt.ptr_g = ptr_g
+        rt.pool_g = SimpleNamespace(nbytes=lambda: nbytes)
+        rt.active_fwd_depth = 2
+        pr._runtimes.add(rt)
+        return rt
+
+    rt_dense = make_rt(1000, 512)
+    rt_expert = make_rt(5000, 512)
+    comm_ctx._dmuon_pool_runtimes = {(1, 0): rt_dense, (2, 0): rt_expert}
+    comm_ctx._dmuon_pool_runtime = rt_dense
+
+    assert pr.runtimes_of(comm_ctx) == (rt_dense, rt_expert)
+
+    # on_forward_hook must call ext.begin_microbatch() exactly once across both runtimes.
+    pr.on_forward_hook(comm_ctx)
+    assert ext.begin_calls == 1
+    assert rt_dense.microbatches == 1 and rt_expert.microbatches == 1
+    assert not rt_dense.need_begin and not rt_expert.need_begin
+
+    # Repeated forward hooks inside the same microbatch must not reset again.
+    pr.on_forward_hook(comm_ctx)
+    assert ext.begin_calls == 1
+
+    # live_ranges_rel must only report steered tensors inside each runtime's own pool_g.
+    assert rt_dense.live_ranges_rel() == [(0, 64)]
+    assert rt_expert.live_ranges_rel() == [(0, 128)]
+
+    # Disabling one runtime must not turn off steering while another runtime is still active.
+    pr._strict = False
+    rt_expert._disable("test non-strict fallback")
+    assert 0 not in ext.modes
+
+    # end_backward resets need_begin for the next microbatch.
+    pr.end_backward(comm_ctx)
+    assert rt_dense.need_begin is True
+    pr._runtimes.discard(rt_dense)
+    pr._runtimes.discard(rt_expert)
+
+
+def test_pool_group_supports_grad_reduce_op_and_grad_scale():
+    """Pool eligibility and kernel_scale support AVG/SUM and non-unit grad_scale (e.g. EP=2 expert domain)."""
+    from types import SimpleNamespace
+    import dmuon._pool.runtime as pr
+
+    g_avg = SimpleNamespace(
+        device=torch.device('cuda', 0),
+        _comm_dtype=torch.bfloat16,
+        _packed_buf_by_owner={(0, 0): torch.empty(16, dtype=torch.bfloat16)},
+        _dp_group=SimpleNamespace(size=lambda: 4),
+        _grad_reduce_op='avg',
+        _grad_scale=0.5,
+        params=[],
+    )
+    g_sum = SimpleNamespace(
+        device=torch.device('cuda', 0),
+        _comm_dtype=torch.bfloat16,
+        _packed_buf_by_owner={(0, 0): torch.empty(16, dtype=torch.bfloat16)},
+        _dp_group=SimpleNamespace(size=lambda: 4),
+        _grad_reduce_op='sum',
+        _grad_scale=0.25,
+        params=[],
+    )
+    if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 9:
+        assert pr._ineligible(g_avg) is None
+        assert pr._ineligible(g_sum) is None
+
+    rt = SimpleNamespace(
+        grad_scale=1.0 / 4,
+        hsdp=False,
+        comm_group=SimpleNamespace(rank=lambda: 0),
+        win_cur=0,
+        win_cur_by_owner={},
+    )
+    pg_avg = pr.PoolGroup(rt, g_avg, 0)
+    pg_sum = pr.PoolGroup(rt, g_sum, 1)
+    assert pg_avg.steer_gidx != pg_sum.steer_gidx
+    assert pg_avg.kernel_scale == pytest.approx(0.5 / 4.0)
+    assert pg_sum.kernel_scale == pytest.approx(0.25)
