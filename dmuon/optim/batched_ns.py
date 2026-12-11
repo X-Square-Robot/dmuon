@@ -243,8 +243,10 @@ class BatchedMuonExecutor:
             mu=mu,
         )
 
-        # Deterministic mode avoids atomicAdd in muon_pre_ns_cuda.
-        is_det = deterministic or torch.are_deterministic_algorithms_enabled()
+        # Only disable muon_pre_ns_cuda (atomicAdd Frobenius norm) under actual
+        # PyTorch deterministic mode. ``NewtonSchulz.deterministic`` is a legacy
+        # alias for ``kernel="cublas"`` and must not disable fused pre/post NS.
+        is_det = torch.are_deterministic_algorithms_enabled()
         can_fused = (
             device.type == "cuda"
             and not is_det
