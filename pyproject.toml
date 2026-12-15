@@ -70,7 +70,7 @@ exclude = [
 ]
 
 [tool.setuptools.package-data]
-dmuon = ["csrc/*.cu"]
+dmuon = ["csrc/*.cu", "csrc/*.cpp", "csrc/comm/*.h", "csrc/comm/*.cuh", "csrc/comm/*.cu", "csrc/comm/*.cpp", "csrc/comm/*/*.h", "csrc/comm/*/*.cuh", "csrc/comm/*/*.cu"]
 
 [tool.ruff]
 line-length = 100

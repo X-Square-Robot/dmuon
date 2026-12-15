@@ -72,8 +72,31 @@ def get_ns_backend() -> str:
     return f"Gram NS · kernel={choice.value} (SM{_SM_VERSION}, {detail})"
 
 
+def _probe_cuda_extension(
+    module_name: str,
+    device_type: str,
+    *,
+    required_api_version: int | None = None,
+) -> bool:
+    """Return True if an installed native CUDA extension loads cleanly."""
+    if device_type != "cuda":
+        return False
+    import importlib
+    import importlib.util
+
+    if importlib.util.find_spec(module_name) is None:
+        return False
+    try:
+        mod = importlib.import_module(module_name)
+    except (ImportError, OSError):
+        return False
+    if required_api_version is not None:
+        return getattr(mod, "api_version", None) == required_api_version
+    return True
+
+
 def get_backend_status() -> dict:
-    """Return a full diagnostic snapshot of the NS kernel dispatch state.
+    """Return a full diagnostic snapshot of DMuon's compute and native extension status.
 
     Returns a plain dict with:
 
@@ -84,6 +107,12 @@ def get_backend_status() -> dict:
       * ``quack_available``              — bool, soft-dep flag
       * ``cute_sm80_available``          — bool, CuteDSL SYRK importable
       * ``cublas_always_available``      — bool, always ``True``
+      * ``fast_clip_cuda``               — bool, ``dmuon._fast_clip_cuda`` loads cleanly
+      * ``layout_copy_cuda``             — bool, ``dmuon._layout_copy_cuda`` loads cleanly
+      * ``baddbmm_lt_cuda``              — bool, ``dmuon._baddbmm_lt_cuda`` loads cleanly
+      * ``muon_fused_cuda``              — bool, ``dmuon._muon_fused_cuda`` loads cleanly
+      * ``pool_steer``                   — bool, ``dmuon._pool_steer`` (API v2) loads cleanly
+      * ``comm_cuda``                    — bool, ``dmuon._comm_cuda`` loads cleanly
 
     Useful for programmatic checks and bug reports.
     """
@@ -94,6 +123,14 @@ def get_backend_status() -> dict:
     device = default_device()
     status["compute_backend"] = "tilelang" if use_tilelang(device) else "torch"
     status["device_type"] = device.type
+    status["fast_clip_cuda"] = _probe_cuda_extension("dmuon._fast_clip_cuda", device.type)
+    status["layout_copy_cuda"] = _probe_cuda_extension("dmuon._layout_copy_cuda", device.type)
+    status["baddbmm_lt_cuda"] = _probe_cuda_extension("dmuon._baddbmm_lt_cuda", device.type)
+    status["muon_fused_cuda"] = _probe_cuda_extension("dmuon._muon_fused_cuda", device.type)
+    status["pool_steer"] = _probe_cuda_extension(
+        "dmuon._pool_steer", device.type, required_api_version=2
+    )
+    status["comm_cuda"] = _probe_cuda_extension("dmuon._comm_cuda", device.type)
     return status
 
 

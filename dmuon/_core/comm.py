@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from collections import defaultdict
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 import torch.distributed as dist
@@ -59,15 +59,21 @@ class DedicatedCommContext:
         post_backward_final_callback_queued: guards the callback so it is
             queued at most once per backward pass.
 
-    Rolling Stage-1 drain (1-outstanding):
-        last_reduced_group: most recently ``reduce_grads``-dispatched group
-            whose Stage-1 shard reduce has not been safety-drained yet.  Each
-            new ``_run_post_backward`` waits only on that Stage-1 event before
-            dispatching its own reduce, mirroring FSDP2's
-            ``reduce_scatter_state`` buffer-lifetime wait.  HSDP Stage-2
+    Rolling Stage-1 drain (1-outstanding per domain / pool runtime):
+        last_reduced_group_by_domain: mapping from domain / pool-runtime key
+            to the most recently ``reduce_grads``-dispatched group in that
+            domain whose Stage-1 shard reduce has not been safety-drained yet.
+            Each new ``_run_post_backward`` waits only on the previous group
+            in the *same* domain before dispatching its own reduce, mirroring
+            FSDP2's ``reduce_scatter_state`` buffer-lifetime wait without
+            cross-domain serialization or pointer clobbering.  HSDP Stage-2
             replicate reduce/all-reduce is intentionally *not* waited here; it
-            is drained at the optimizer/root-post-backward boundary.  Reset by
-            the root post-backward callback at the end of every backward pass.
+            is drained at the optimizer/root-post-backward boundary.  Cleared
+            by the root post-backward callback at the end of every backward
+            pass.
+        last_reduced_group: compatibility mirror of the most recently
+            ``reduce_grads``-dispatched group across all domains (reset to
+            ``None`` at the end of every backward pass).
     """
 
     def __init__(
@@ -123,10 +129,11 @@ class DedicatedCommContext:
         self.post_backward_final_callback_queued: bool = False
         self._parameter_retention_depth = 0
         self._parameter_retention_cleanup_error: Optional[str] = None
-        # Rolling-drain pointer for the 1-outstanding reduce policy; see the
-        # class docstring's "Rolling reduce drain" section.  Untyped because
-        # it holds whichever concrete group type the active backend uses
-        # (FSDP2 or DDP), same convention as ``post_forward_order``.
+        # Rolling-drain slots for the 1-outstanding-per-domain reduce policy;
+        # see the class docstring's "Rolling Stage-1 drain" section.  Untyped
+        # because values hold whichever concrete group type the active backend
+        # uses (FSDP2 or DDP), same convention as ``post_forward_order``.
+        self.last_reduced_group_by_domain: dict[object, Any] = {}
         self.last_reduced_group = None
         self.record_forward_profile = _env_flag("DMUON_RECORD_FORWARD_PROFILE")
         self.record_post_step_profile = self.record_forward_profile or _env_flag(

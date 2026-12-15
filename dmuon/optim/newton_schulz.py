@@ -199,6 +199,7 @@ class NewtonSchulz:
         # kernel is cublas.  Existing call sites that check
         # ``self.deterministic`` keep working unchanged.
         self.deterministic = chosen == SyrkBackend.CUBLAS
+        self._explicit_deterministic = bool(deterministic) and chosen == SyrkBackend.CUBLAS
 
     def local(self, G: Tensor, steps: int, *, compute_backend: str = "auto") -> Tensor:
         """Run NS on a full (un-sharded) matrix.
