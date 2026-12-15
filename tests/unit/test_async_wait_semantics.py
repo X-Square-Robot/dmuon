@@ -454,6 +454,115 @@ def test_root_callback_can_still_drain_full_reduce_for_legacy_mode():
     assert comm_ctx.post_backward_final_callback_queued is False
 
 
+def test_post_backward_drains_independently_per_domain_and_pool_runtime():
+    """Alternating dense/expert backward must drain each domain/pool runtime
+    independently without cross-domain waits or clobbering another domain's slot."""
+    rt_dense = object()
+    rt_expert = object()
+
+    dense_l2 = _FakeReduceGroup()
+    dense_l2._domain_name = "dense"
+    dense_l2._pool = SimpleNamespace(rt=rt_dense)
+
+    expert_l2 = _FakeReduceGroup()
+    expert_l2._domain_name = "expert"
+    expert_l2._pool = SimpleNamespace(rt=rt_expert)
+
+    dense_l1 = _FakeReduceGroup()
+    dense_l1._domain_name = "dense"
+    dense_l1._pool = SimpleNamespace(rt=rt_dense)
+
+    expert_l1 = _FakeReduceGroup()
+    expert_l1._domain_name = "expert"
+    expert_l1._pool = SimpleNamespace(rt=rt_expert)
+
+    comm_ctx = SimpleNamespace(last_reduced_group_by_domain={}, last_reduced_group=None)
+
+    _dedicated_state_for_group(dense_l2, comm_ctx)._run_post_backward()
+    assert dense_l2.stage1_waits == 0
+
+    # Expert L2 must NOT wait on dense L2 and must NOT overwrite dense's slot.
+    _dedicated_state_for_group(expert_l2, comm_ctx)._run_post_backward()
+    assert dense_l2.stage1_waits == 0
+    assert expert_l2.stage1_waits == 0
+    assert comm_ctx.last_reduced_group_by_domain[("pool", id(rt_dense))] is dense_l2
+    assert comm_ctx.last_reduced_group_by_domain[("pool", id(rt_expert))] is expert_l2
+
+    # Dense L1 drains dense L2 only; expert L2 remains untouched.
+    _dedicated_state_for_group(dense_l1, comm_ctx)._run_post_backward()
+    assert dense_l2.stage1_waits == 1
+    assert expert_l2.stage1_waits == 0
+    assert comm_ctx.last_reduced_group_by_domain[("pool", id(rt_dense))] is dense_l1
+    assert comm_ctx.last_reduced_group_by_domain[("pool", id(rt_expert))] is expert_l2
+
+    # Expert L1 drains expert L2 only; dense L1 remains untouched.
+    _dedicated_state_for_group(expert_l1, comm_ctx)._run_post_backward()
+    assert expert_l2.stage1_waits == 1
+    assert dense_l1.stage1_waits == 0
+    assert comm_ctx.last_reduced_group_by_domain[("pool", id(rt_dense))] is dense_l1
+    assert comm_ctx.last_reduced_group_by_domain[("pool", id(rt_expert))] is expert_l1
+
+
+def test_post_backward_non_pooled_domains_drain_independently_and_shared_pool_rt_drains():
+    """Non-pooled groups key by _domain_name; pooled groups sharing one PoolRuntime
+    still drain each other to preserve 1-outstanding safety on the shared gradient ring."""
+    dense_a = _FakeReduceGroup()
+    dense_a._domain_name = "dense"
+    expert_a = _FakeReduceGroup()
+    expert_a._domain_name = "expert"
+    dense_b = _FakeReduceGroup()
+    dense_b._domain_name = "dense"
+
+    comm_ctx = SimpleNamespace(last_reduced_group_by_domain={}, last_reduced_group=None)
+    _dedicated_state_for_group(dense_a, comm_ctx)._run_post_backward()
+    _dedicated_state_for_group(expert_a, comm_ctx)._run_post_backward()
+    assert dense_a.stage1_waits == 0
+    _dedicated_state_for_group(dense_b, comm_ctx)._run_post_backward()
+    assert dense_a.stage1_waits == 1
+    assert expert_a.stage1_waits == 0
+
+    shared_rt = object()
+    p1 = _FakeReduceGroup()
+    p1._domain_name = "domain_a"
+    p1._pool = SimpleNamespace(rt=shared_rt)
+    p2 = _FakeReduceGroup()
+    p2._domain_name = "domain_b"
+    p2._pool = SimpleNamespace(rt=shared_rt)
+
+    _dedicated_state_for_group(p1, comm_ctx)._run_post_backward()
+    _dedicated_state_for_group(p2, comm_ctx)._run_post_backward()
+    assert p1.stage1_waits == 1
+    assert comm_ctx.last_reduced_group_by_domain[("pool", id(shared_rt))] is p2
+
+
+def test_root_callback_clears_all_per_domain_reduced_slots():
+    """Root post-backward callback must clear every per-domain slot and the legacy mirror."""
+    g_dense = _FakeReduceGroup(delay_stage2_to_optimizer=True)
+    g_dense._domain_name = "dense"
+    g_expert = _FakeReduceGroup(delay_stage2_to_optimizer=True)
+    g_expert._domain_name = "expert"
+
+    comm_ctx = SimpleNamespace(
+        all_states=[
+            _dedicated_state_for_group(g_dense, None),
+            _dedicated_state_for_group(g_expert, None),
+        ],
+        last_reduced_group_by_domain={},
+        last_reduced_group=None,
+        post_backward_final_callback_queued=True,
+    )
+    for st in comm_ctx.all_states:
+        st.comm_ctx = comm_ctx
+
+    _root_post_backward_final_callback(comm_ctx)
+
+    assert g_dense.reduce_calls == 1 and g_expert.reduce_calls == 1
+    assert g_dense.stage1_waits == 0 and g_expert.stage1_waits == 0
+    assert comm_ctx.last_reduced_group_by_domain == {}
+    assert comm_ctx.last_reduced_group is None
+    assert comm_ctx.post_backward_final_callback_queued is False
+
+
 # ---------------------------------------------------------------------------
 # Tests — wait-before-read invariant
 # ---------------------------------------------------------------------------

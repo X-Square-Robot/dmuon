@@ -42,6 +42,22 @@ def _is_backward_pass() -> bool:
     return torch._C._current_graph_task_id() != -1
 
 
+def _reduce_drain_key(group) -> object:
+    """Return the rolling Stage-1 drain bucket key for ``group``.
+
+    Pooled groups share a gradient ``ByteRing`` per ``PoolRuntime``, so keying
+    by ``pool.rt`` isolates 1-outstanding draining per physical pool without
+    cross-domain serialization or pointer clobbering. Non-pooled groups key by
+    ``_domain_name`` so multi-domain models still drain each domain
+    independently.
+    """
+    pool = getattr(group, "_pool", None)
+    rt = getattr(pool, "rt", None) if pool is not None else None
+    if rt is not None:
+        return ("pool", id(rt))
+    return ("domain", getattr(group, "_domain_name", None))
+
+
 def _defer_sharded_adamw_reduce_to_root() -> bool:
     value = os.environ.get("DMUON_DEFER_SHARDED_ADAMW_REDUCE_TO_ROOT", "1")
     return value not in {"", "0", "false", "False", "FALSE"}
@@ -264,14 +280,15 @@ class DedicatedState:
         ``_unsharded_param`` object, so no forward-time snapshot / transfer
         step is needed — ``reduce_grads`` reads ``.grad`` in place.
 
-        Rolling reduce drain (1-outstanding): before dispatching this group's
-        reduce, wait only on the previously-dispatched group's Stage-1
-        shard-reduce event.  This mirrors FSDP2's inter-group
-        ``reduce_scatter_state.event`` wait: it bounds the lifetime of
-        shard-reduce input buffers, but does not wait the HSDP Stage-2
-        replicate reduce/all-reduce tail.  The full reduce tail remains an
-        optimizer dependency and is drained by the root callback or optimizer
-        prepare path.
+        Rolling reduce drain (1-outstanding per domain / pool runtime): before
+        dispatching this group's reduce, wait only on the previously-dispatched
+        group's Stage-1 shard-reduce event in the same domain / pool runtime.
+        This mirrors FSDP2's inter-group ``reduce_scatter_state.event`` wait:
+        it bounds the lifetime of shard-reduce input buffers without
+        cross-domain serialization or pointer clobbering, and does not wait the
+        HSDP Stage-2 replicate reduce/all-reduce tail.  The full reduce tail
+        remains an optimizer dependency and is drained by the root callback or
+        optimizer prepare path.
         """
         if self.group._post_backward_fired:
             return
@@ -283,7 +300,14 @@ class DedicatedState:
             and not bool(getattr(self.comm_ctx, "_in_root_post_backward", False))
         ):
             return
-        prev = self.comm_ctx.last_reduced_group
+        drain_map = getattr(self.comm_ctx, "last_reduced_group_by_domain", None)
+        drain_key = _reduce_drain_key(self.group)
+        if drain_map is not None:
+            prev = drain_map.get(drain_key)
+        else:
+            prev = getattr(self.comm_ctx, "last_reduced_group", None)
+            if prev is not None and _reduce_drain_key(prev) != drain_key:
+                prev = None
         if prev is not None and prev is not self.group:
             wait_stage1 = getattr(prev, "wait_for_stage1_reduce", None)
             if wait_stage1 is not None:
@@ -300,6 +324,8 @@ class DedicatedState:
             and not self.group.reduce_grads_enabled
         ):
             self.group.reshard()
+        if drain_map is not None:
+            drain_map[drain_key] = self.group
         self.comm_ctx.last_reduced_group = self.group
         self.group._post_backward_fired = True
 
@@ -398,8 +424,8 @@ def _root_post_backward_final_callback(comm_ctx: DedicatedCommContext) -> None:
        post-step publish instead of forcing a hard end-of-backward barrier.
 
     The two passes are intentionally separated: step 1's ``_run_post_backward``
-    calls may dispatch new reduces (updating ``last_reduced_group``), so the
-    drain in step 2 has to run *after* all dispatches are in flight.
+    calls may dispatch new reduces (updating ``last_reduced_group_by_domain``),
+    so the drain in step 2 has to run *after* all dispatches are in flight.
     """
     try:
         comm_ctx._in_root_post_backward = True
@@ -414,6 +440,9 @@ def _root_post_backward_final_callback(comm_ctx: DedicatedCommContext) -> None:
         if not delay_stage2:
             for state in comm_ctx.all_states:
                 state.group.wait_for_reduce()
+        drain_map = getattr(comm_ctx, "last_reduced_group_by_domain", None)
+        if drain_map is not None:
+            drain_map.clear()
         comm_ctx.last_reduced_group = None
         if (
             getattr(comm_ctx, "_dmuon_pool_runtimes", None)
