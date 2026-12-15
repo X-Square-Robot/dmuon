@@ -69,6 +69,54 @@ Warmup and activation are one-time costs. Measure steady-state performance
 after activation, and check the `dmuon pool on` log to verify which transports
 and groups actually use device kernels.
 
+## Hook boundaries and activation checkpointing
+
+Each `OwnershipDomain` allocates its own independent parameter byte ring
+(`p_ring`) and gradient byte ring (`g_ring`), sized from the configured prefetch
+and rolling-drain depth. Follow these wrapping rules to avoid
+`parameter byte ring exhausted` or `gradient byte ring exhausted` errors:
+
+- **Avoid same-domain nested hooks**: Do not match both a parent module (such as
+  a `DecoderLayer` that directly owns `norm` or `router` parameters) and a
+  same-domain child submodule (such as `self_attn`) in
+  `hook_boundary_predicate`. Nested hooks in the same domain overlap their
+  parameter and gradient leases across the parent and child scopes.
+- **Activation checkpointing (`recompute`) rule**: Keep at most **one
+  non-nested hook per `OwnershipDomain`** inside each `checkpoint()` boundary.
+  During backward recomputation, `reshard()` is skipped while replaying the
+  checkpointed forward region, so every group unsharded inside that
+  `checkpoint()` holds its `p_ring` lease until backward completes. If you split
+  `self_attn` and `mlp` / `shared_expert` into separate same-domain hook groups,
+  wrap each submodule with its own `checkpoint()` call rather than wrapping both
+  under a single `checkpoint()`.
+- **Recommended multi-domain MoE pattern**: Assign dense layer parameters and
+  routed expert parameters to separate `OwnershipDomain` instances. Because each
+  domain owns an independent `p_ring` and `g_ring`, a single checkpointed
+  `DecoderLayer` can cleanly host one `dense` group alongside one `expert`
+  group:
+
+```python
+domains = {
+    "dense": dmuon.OwnershipDomain("dense", shard_mesh=dp_ep_mesh, grad_scale=1.0),
+    "expert": dmuon.OwnershipDomain("expert", shard_mesh=dp_mesh, grad_scale=1.0 / ep_size),
+}
+
+def policy(name, param):
+    domain = "expert" if ".routed_experts." in name else "dense"
+    route = "sharded_adamw" if param.ndim < 2 else "muon"
+    return {"route": route, "domain": domain}
+
+# One non-nested hook per OwnershipDomain inside each checkpoint(DecoderLayer):
+# DecoderLayer owns dense params (attn/norm/router/shared_expert); RoutedExperts owns expert params.
+dmuon.dedicate_params(
+    model,
+    domains=domains,
+    default_domain="dense",
+    param_policy_fn=policy,
+    hook_boundary_predicate=lambda m: isinstance(m, (DecoderLayer, RoutedExperts)),
+)
+```
+
 ## Supported execution and fallback
 
 The plan assumes stable wrapping boundaries and collective order across ranks.

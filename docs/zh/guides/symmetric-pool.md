@@ -58,6 +58,46 @@ BF16 节点内求和使用 FP32 内部累加，最终结果再舍入到 BF16。
 预热和池子激活是一次性开销，速度应在激活后的稳态阶段测量。
 检查 `dmuon pool on` 日志，确认哪些组实际使用了自有通信算子。
 
+## Hook 边界与激活重计算
+
+每个 `OwnershipDomain` 拥有各自独立的参数字节环（`p_ring`）和梯度字节环（`g_ring`），
+容量按配置的预取与 rolling-drain 深度规划。请遵循以下 wrapping 规则，避免触发
+`parameter byte ring exhausted` 或 `gradient byte ring exhausted` 报错：
+
+- **避免同域嵌套 Hook**：不要在 `hook_boundary_predicate` 中同时匹配父模块（例如直接持有
+  `norm` 或 `router` 参数的 `DecoderLayer`）以及同一 `OwnershipDomain` 下的子模块（例如
+  `self_attn`）。同域嵌套 Hook 会导致父子作用域的参数槽与梯度槽同时被占用。
+- **激活重计算（`recompute`）边界规则**：在每个 `checkpoint()` 作用域内，每个
+  `OwnershipDomain` 最多保留**一个非嵌套 Hook 组**。反向重计算回放前向时会跳过
+  `reshard()`，导致该 `checkpoint()` 内部所有 unshard 过的组一直持有 `p_ring` 租约直到
+  反向结束。如需将 `self_attn` 与 `mlp` / `shared_expert` 拆分为同域下的独立组，请分别为
+  各子模块单独包裹 `checkpoint()`，而不是将多个同域组放进同一个 `checkpoint()`。
+- **推荐的多域 MoE 用法**：将 dense 层参数与 routed experts 参数划分到不同的
+  `OwnershipDomain`。由于不同域的 `p_ring` 与 `g_ring` 相互隔离，单个 `checkpoint(DecoderLayer)`
+  内可以安全地同时包含一个 `dense` 组和一个 `expert` 组：
+
+```python
+domains = {
+    "dense": dmuon.OwnershipDomain("dense", shard_mesh=dp_ep_mesh, grad_scale=1.0),
+    "expert": dmuon.OwnershipDomain("expert", shard_mesh=dp_mesh, grad_scale=1.0 / ep_size),
+}
+
+def policy(name, param):
+    domain = "expert" if ".routed_experts." in name else "dense"
+    route = "sharded_adamw" if param.ndim < 2 else "muon"
+    return {"route": route, "domain": domain}
+
+# 每个 checkpoint(DecoderLayer) 内每个 OwnershipDomain 仅有一个非嵌套 Hook：
+# DecoderLayer 承载 dense 域参数（attn/norm/router/shared_expert），RoutedExperts 承载 expert 域参数。
+dmuon.dedicate_params(
+    model,
+    domains=domains,
+    default_domain="dense",
+    param_policy_fn=policy,
+    hook_boundary_predicate=lambda m: isinstance(m, (DecoderLayer, RoutedExperts)),
+)
+```
+
 ## 使用边界与回退
 
 规划要求 wrapping 边界和集合通信顺序在各 rank 上稳定。TP 分片和不兼容的梯度
