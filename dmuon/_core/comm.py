@@ -119,8 +119,14 @@ class DedicatedCommContext:
             )
         self.post_forward_order: list = []  # DedicatedParamGroup | DedicatedParamGroupDDP
         self.all_states: list[DedicatedState] = []
+        self.canonical_order: list = []
         self.forward_prefetch_depth = 1
         self.post_backward_final_callback_queued: bool = False
+        self._outer_task_id: Optional[int] = None
+        self._reduce_cursor: int = 0
+        self._outer_grad: Optional[bool] = None
+        self._needs_forward_reset: bool = True
+        self._any_grad_accumulated: bool = False
         self._parameter_retention_depth = 0
         self._parameter_retention_cleanup_error: Optional[str] = None
         # Rolling-drain pointer for the 1-outstanding reduce policy; see the
@@ -210,6 +216,48 @@ class DedicatedCommContext:
             indices = getattr(state.group, "_post_forward_indices", None)
             if indices is not None:
                 indices.clear()
+
+    def build_canonical_order(self) -> list:
+        by_group = {id(s.group): s for s in reversed(self.all_states)}
+        first_seen, seen_fwd = [], set()
+        for g in getattr(self, "post_forward_order", ()):
+            if id(g) not in seen_fwd and id(g) in by_group:
+                seen_fwd.add(id(g))
+                first_seen.append(by_group[id(g)])
+        src = list(reversed(first_seen))
+        src.extend(reversed(self.all_states))
+        normal, deferred, seen = [], [], set()
+        for s in src:
+            gid = id(s.group)
+            if gid in seen:
+                continue
+            seen.add(gid)
+            if getattr(s.group, "_has_aliased_params", False) or _is_deferred_sharded_adamw(
+                s.group
+            ):
+                deferred.append(s)
+            else:
+                normal.append(s)
+        self.canonical_order = normal + deferred
+        return self.canonical_order
+
+    def reset_backward_state(self) -> None:
+        self._outer_task_id = None
+        self.last_reduced_group = None
+        self._reduce_cursor = 0
+        self._any_grad_accumulated = False
+        self.post_backward_final_callback_queued = False
+        self._needs_forward_reset = True
+        self.canonical_order = []
+        for s in self.all_states:
+            targets = getattr(s, "_accumulated_targets", None)
+            if targets is not None:
+                targets.clear()
+            g = s.group
+            g._grad_ready = False
+            g._defer_to_root = False
+            g._post_backward_fired = False
+            g._inflight_bwd = 0
 
     def record_forward_unshard_counter(self, group_name: str, **values: int) -> None:
         if not self.record_forward_profile:
@@ -375,6 +423,28 @@ class DedicatedCommContext:
         )
         result["enabled"] = self.record_post_step_profile
         return result
+
+
+def _is_deferred_sharded_adamw(group: object) -> bool:
+    has_sa = getattr(group, "_has_sharded_adamw", None)
+    if has_sa is None:
+        has_sa = any(
+            bool(getattr(p, "uses_sharded_adamw", lambda: False)())
+            for p in getattr(group, "params", ())
+        )
+        try:
+            group._has_sharded_adamw = has_sa
+        except AttributeError:
+            pass
+    if not has_sa:
+        return False
+    return os.environ.get("DMUON_DEFER_SHARDED_ADAMW_REDUCE_TO_ROOT", "1") not in {
+        "",
+        "0",
+        "false",
+        "False",
+        "FALSE",
+    }
 
 
 def _env_flag(name: str) -> bool:
