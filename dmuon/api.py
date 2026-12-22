@@ -26,7 +26,7 @@ from ._core.process_groups import (
     maybe_isolate_process_group,
     resolve_process_group_policy,
 )
-from ._core.state import DedicatedState
+from ._core.state import DedicatedState, register_root_gradient_hooks
 from ._core.tp import is_tp_sharded
 from .domain import OwnershipDomain, resolve_ownership_domains
 from .policy import ParamPolicyFn, resolve_param_policies
@@ -151,6 +151,27 @@ def _attach_dedicated_state(module: nn.Module, state: DedicatedState) -> None:
     module._dedicated_states = states
     if not hasattr(module, "_dedicated_state"):
         module._dedicated_state = state
+
+
+def _setup_group_aliases(layer_module: nn.Module, d_params, group, *, attach_hooks: bool) -> None:
+    group._has_aliased_params = any(
+        getattr(p, "_has_aliased_params", False) or getattr(p, "_alias_modules", ())
+        for p in d_params
+    )
+    if not attach_hooks:
+        return
+    seen: set[tuple[int, int]] = set()
+    for dp in d_params:
+        for alias_mod, _ in getattr(dp, "_alias_modules", ()):
+            if alias_mod is not layer_module and (id(alias_mod), id(group)) not in seen:
+                seen.add((id(alias_mod), id(group)))
+
+                def _alias_pre_forward(_mod, _args, _group=group) -> None:
+                    _group._pre_forward_wait()
+                    _group.unshard()
+                    _group.wait_for_unshard()
+
+                alias_mod.register_forward_pre_hook(_alias_pre_forward)
 
 
 def _policy_group_key(d_param) -> tuple[object, ...]:
@@ -936,6 +957,7 @@ def dedicate_params(
                     d_param._alias_modules = aliases
                     for alias_module, alias_name in aliases:
                         unsafe_setattr_param(alias_module, alias_name, d_param._placeholder)
+            d_param._has_aliased_params = len(parent_modules) > 1
             d_param._dmuon_policy = policy
             layer_to_dparams[(layer_module, _policy_group_key(d_param))].append(d_param)
 
@@ -950,6 +972,7 @@ def dedicate_params(
             comm_ctx,
             delay_stage2_to_optimizer=delay_stage2_to_optimizer,
         )
+        _setup_group_aliases(layer_module, d_params, group, attach_hooks=not reshard_after_forward)
         base_name = module_fqns.get(id(layer_module), "<unknown>")
         group._debug_name = (
             base_name if is_legacy_single_domain else f"{base_name}[{group._domain_name}]"
@@ -964,6 +987,7 @@ def dedicate_params(
 
     # Store comm_ctx on model for external access (e.g., reset in training loop)
     model._dedicated_comm_ctx = comm_ctx
+    register_root_gradient_hooks(model, comm_ctx)
 
     return result if result.matrix_owners else assignment
 
@@ -1121,7 +1145,8 @@ def dedicate_params_ddp(
 
     for param, coord in normalized.items():
         policy = policies[param]
-        parent_module, param_name = _find_parent_module(model, param)
+        parent_modules = _find_parent_modules(model, param)
+        parent_module, param_name = parent_modules[0]
         layer_module = _resolve_hook_module(
             model,
             param,
@@ -1147,6 +1172,8 @@ def dedicate_params_ddp(
             optim_dtype=policy.optim_dtype,
             route_hint=policy.route,
         )
+        d_param._has_aliased_params = len(parent_modules) > 1
+        d_param._alias_modules = parent_modules[1:]
         d_param._dmuon_policy = policy
         layer_to_dparams[(layer_module, _policy_group_key(d_param))].append(d_param)
 
@@ -1155,6 +1182,7 @@ def dedicate_params_ddp(
     _validate_policy_hook_boundaries(layer_to_dparams, module_fqns)
     for (layer_module, _policy_key), d_params in layer_to_dparams.items():
         group = DedicatedParamGroupDDP(d_params, comm_ctx)
+        _setup_group_aliases(layer_module, d_params, group, attach_hooks=True)
         group._debug_name = module_fqns.get(id(layer_module), "<unknown>")
         # ``reshard_after_forward`` is meaningless on the DDP path (no
         # storage to free). Pass False so DedicatedState skips the
@@ -1168,6 +1196,7 @@ def dedicate_params_ddp(
     _link_forward_prefetch_states(model, all_states, comm_ctx)
 
     model._dedicated_comm_ctx = comm_ctx
+    register_root_gradient_hooks(model, comm_ctx)
     return assignment
 
 
@@ -1294,7 +1323,8 @@ def dedicate_params_ddp_tp(
 
     for param, coord in normalized.items():
         policy = policies[param]
-        parent_module, param_name = _find_parent_module(model, param)
+        parent_modules = _find_parent_modules(model, param)
+        parent_module, param_name = parent_modules[0]
         layer_module = _resolve_hook_module(
             model,
             param,
@@ -1339,6 +1369,8 @@ def dedicate_params_ddp_tp(
             tp_owner_local_rank=(result.tp_owners[param] if param in result.tp_owners else 0),
             tp_group=tp_group,
         )
+        d_param._has_aliased_params = len(parent_modules) > 1
+        d_param._alias_modules = parent_modules[1:]
         d_param._dmuon_policy = policy
         layer_to_dparams[(layer_module, _policy_group_key(d_param))].append(d_param)
 
@@ -1347,6 +1379,7 @@ def dedicate_params_ddp_tp(
     _validate_policy_hook_boundaries(layer_to_dparams, module_fqns)
     for (layer_module, _policy_key), d_params in layer_to_dparams.items():
         group = DedicatedParamGroupDDP(d_params, comm_ctx)
+        _setup_group_aliases(layer_module, d_params, group, attach_hooks=True)
         group._debug_name = module_fqns.get(id(layer_module), "<unknown>")
         state = DedicatedState(layer_module, group, comm_ctx, reshard_after_forward=False)
         _attach_dedicated_state(layer_module, state)
@@ -1355,4 +1388,5 @@ def dedicate_params_ddp_tp(
     _link_forward_prefetch_states(model, all_states, comm_ctx)
 
     model._dedicated_comm_ctx = comm_ctx
+    register_root_gradient_hooks(model, comm_ctx)
     return assignment

@@ -1103,7 +1103,7 @@ class DedicatedParamGroup:
                 if getattr(self, "_matrix_params", None) is not None:
                     self._matrix_params.split_gradients()
                 for p in self.params:
-                    if not p._is_unsharded or _raw_grad(p) is None:
+                    if _raw_grad(p) is None:
                         continue
                     grad = _get_grad_for_reduce(p, copy_borrowed=p._accumulated_grad is None)
                     if p._accumulated_grad is not None:
@@ -1157,7 +1157,6 @@ class DedicatedParamGroup:
                     p
                     for p in self.params
                     if not _sharded_adamw_enabled(p)
-                    and p._is_unsharded
                     and (_raw_grad(p) is not None or p._accumulated_grad is not None)
                 ]
                 if normal_work:
@@ -1185,7 +1184,6 @@ class DedicatedParamGroup:
                     p
                     for p in self.params
                     if _sharded_adamw_enabled(p)
-                    and p._is_unsharded
                     and (_raw_grad(p) is not None or p._accumulated_grad is not None)
                 ]
                 if sharded_work:
@@ -2229,10 +2227,11 @@ class DedicatedParamGroup:
         if not self._post_forward_indices:
             return
         curr_index = self._post_forward_indices.pop()
-        if (target_index := curr_index - 1) < 0:
+        target_index = curr_index - 1
+        if target_index < 0 or target_index >= len(self.comm_ctx.post_forward_order):
             return
         target_group = self.comm_ctx.post_forward_order[target_index]
-        if not target_group._post_forward_indices:
+        if target_group is self or not target_group._post_forward_indices:
             return  # target already backward'd — prefetch would read stale data
         target_group.unshard(prefetch=True)  # dispatch only — no wait
 

@@ -29,6 +29,7 @@ from __future__ import annotations
 from collections import defaultdict
 from contextlib import contextmanager
 from typing import Iterator, Optional
+import weakref
 
 import torch
 import torch.distributed as dist
@@ -141,6 +142,7 @@ class _ReplicatedGroup:
             self._hook_handles.append(h)
 
         # End-of-backward flush state.
+        self._model_ref = weakref.ref(model)
         self._pending: list[nn.Parameter] = []
         self._final_cb_queued: bool = False
 
@@ -154,9 +156,18 @@ class _ReplicatedGroup:
         per backward via an autograd-engine root callback so every queued
         param is visible when the batch is coalesced.
         """
+        model = self._model_ref()
+        comm_ctx = getattr(model, "_dedicated_comm_ctx", None) if model is not None else None
+        if comm_ctx is not None:
+            comm_ctx._any_grad_accumulated = True
         if not self._sync_enabled:
             return
         self._pending.append(p)
+        if comm_ctx is not None and getattr(comm_ctx, "_outer_task_id", None) not in (
+            None,
+            torch._C._current_graph_task_id(),
+        ):
+            return
         if not self._final_cb_queued:
             Variable._execution_engine.queue_callback(self._flush)
             self._final_cb_queued = True
@@ -170,8 +181,10 @@ class _ReplicatedGroup:
         semantics for gradient averaging.
         """
         try:
+            if not self._sync_enabled:
+                return
             buckets: dict[tuple[torch.dtype, torch.device], list[nn.Parameter]] = defaultdict(list)
-            for p in self._pending:
+            for p in self.params:
                 if p.grad is None:
                     continue
                 grad = p.grad._local_tensor if hasattr(p.grad, "_local_tensor") else p.grad

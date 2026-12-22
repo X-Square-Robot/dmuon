@@ -205,11 +205,13 @@ class DedicatedParamGroupDDP:
                 grad = p._orig_param.grad
                 if grad is None:
                     continue
-                grad = p.local_grad_for_reduce(grad)
+                grad = p.local_grad_for_reduce(grad).data
+                if p._grad_dtype is not None and grad.dtype != p._grad_dtype:
+                    grad = grad.to(p._grad_dtype)
                 if p._accumulated_grad is not None:
-                    p._accumulated_grad.add_(grad.data)
+                    p._accumulated_grad.add_(grad)
                 else:
-                    p._accumulated_grad = grad.data.clone()
+                    p._accumulated_grad = grad.clone()
                 p.clear_live_grad()
             return
 
@@ -218,17 +220,6 @@ class DedicatedParamGroupDDP:
         if self._post_reduce_event is not None:
             self.wait_for_reduce()
 
-        # Merge any accumulated gradients from prior no_sync micro-batches.
-        for p in self.params:
-            if p._accumulated_grad is not None:
-                cur = p._orig_param.grad
-                if cur is not None:
-                    cur_local = p.local_grad_for_reduce(cur)
-                    cur_local.data.add_(p._accumulated_grad)
-                else:
-                    p.set_live_grad_from_local(p._accumulated_grad.clone())
-                p._accumulated_grad = None
-
         reduce_stream = self.comm_ctx.reduce_stream
         reduce_stream.wait_stream(self._device_module.current_stream())
 
@@ -236,15 +227,26 @@ class DedicatedParamGroupDDP:
         dp_group = self._dp_group
 
         with self._device_module.stream(reduce_stream):
-            work = [p for p in self.params if p._orig_param.grad is not None]
+            work = [
+                p
+                for p in self.params
+                if p._orig_param.grad is not None or p._accumulated_grad is not None
+            ]
             if work:
                 with dist._coalescing_manager(group=dp_group, device=self.device):
                     for p in work:
                         grad = p._orig_param.grad
-                        assert grad is not None
-                        gdata = p.local_grad_for_reduce(grad).data.contiguous()
-                        if p._grad_dtype is not None and gdata.dtype != p._grad_dtype:
-                            gdata = gdata.to(p._grad_dtype)
+                        if grad is not None:
+                            gdata = p.local_grad_for_reduce(grad).data.contiguous()
+                            if p._grad_dtype is not None and gdata.dtype != p._grad_dtype:
+                                gdata = gdata.to(p._grad_dtype)
+                            if p._accumulated_grad is not None:
+                                gdata = p._accumulated_grad.add_(gdata).contiguous()
+                        else:
+                            gdata = p._accumulated_grad.contiguous()
+                        p._accumulated_grad = None
+                        if gdata.device.type != "cpu":
+                            gdata.record_stream(reduce_stream)
                         dist.reduce(
                             gdata,
                             dst=self._global_owner_ranks[p.owner_rank],

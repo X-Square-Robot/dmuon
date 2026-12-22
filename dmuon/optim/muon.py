@@ -1948,11 +1948,22 @@ class Muon(Optimizer):
             if getattr(dp, "_dmuon_route", None) == "sharded_adamw":
                 dp._sharded_adamw_grad = None
             dp._accumulated_grad = None
+            for attr in ("_unsharded_param", "_orig_param"):
+                leaf = getattr(dp, attr, None)
+                if leaf is not None:
+                    if set_to_none:
+                        leaf.grad = None
+                    elif leaf.grad is not None:
+                        leaf.grad.zero_()
         for state in self._comm_ctx.all_states:
             matrices = getattr(state.group, "_matrix_params", None)
             if matrices is not None:
                 for parent in matrices.entries:
-                    parent._unsharded_param.grad = None
+                    if parent._unsharded_param is not None:
+                        if set_to_none:
+                            parent._unsharded_param.grad = None
+                        elif parent._unsharded_param.grad is not None:
+                            parent._unsharded_param.grad.zero_()
             # Replicate-gated Stage-1 partials never flushed by a Stage-2 reduce.
             partials = getattr(state.group, "_partial_reduce_by_param", None)
             if partials:
