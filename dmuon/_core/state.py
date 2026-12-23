@@ -1,20 +1,26 @@
 """DedicatedState: hook management for dedicated parameter groups.
 
-Registers forward pre/post hooks and backward hooks on a layer module:
-- pre_forward: dispatch broadcast on broadcast_stream, wait, finalize,
-               register post-backward hook (reduce + reshard) on inputs
-- post_forward: reshard, record post-forward order, register pre-backward hook
-- pre_backward: unshard (dispatch + wait), prefetch next layer, queue root callback
-- post_backward: reduce grads, reshard
+Registers forward pre/post hooks and backward nodes on a layer module:
+- pre_forward: dispatch broadcast on broadcast_stream, wait, finalize params,
+               wrap all grad-requiring inputs in one per-call post-backward node
+- post_forward: reshard, record post-forward order, wrap grad-requiring outputs
+                in pre-backward nodes (unshard trigger)
+- pre_backward: unshard (dispatch + wait), prefetch next group, record call entry
+- post_backward: reduce + reshard once per outer backward GraphTask, only after
+                 all group leaf AccumulateGrad hooks have completed and all calls
+                 seen in backward have finished their input-gradient backward
 
-Note (Phase 2): the old forward-time-params snapshot + grad-transfer step is
-gone. With persistent ``_unsharded_param`` (only storage is resized across
-unshard/reshard), autograd writes ``.grad`` directly onto the same Parameter
-object across both forward and the subsequent re-unshard, so nothing has to
-be transferred.
+Gradient readiness comes from PyTorch's ``AccumulateGrad`` node hooks rather than
+module-input arrival order, so shared, tied, multi-call and repeated-forward
+parameters accumulate all contributions before any reduction runs.
+
+Note (Phase 2): with persistent ``_unsharded_param`` (only storage is resized
+across unshard/reshard), autograd writes ``.grad`` directly onto the same
+Parameter object across both forward and the subsequent re-unshard.
 """
 
 import os
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -54,6 +60,92 @@ def _group_has_sharded_adamw(group: object) -> bool:
     )
 
 
+def _group_defers_to_root(group: object) -> bool:
+    """Groups whose reduction is deferred to the outer root callback.
+
+    Tied / multi-parent parameters share one AccumulateGrad target across
+    module boundaries that may not own hooks on every alias; reducing them at
+    the outer backward boundary avoids any cross-boundary timing assumption.
+    """
+    return any(bool(getattr(p, "_alias_modules", ())) for p in getattr(group, "params", ()))
+
+
+def _tracked_grad_targets(group: object) -> list[torch.Tensor]:
+    """Distinct trainable leaf tensors whose AccumulateGrad writes group ``.grad``."""
+    targets: list[torch.Tensor] = []
+    seen: set[int] = set()
+    for p in getattr(group, "params", ()):
+        parent = getattr(p, "matrix_parent", None)
+        target = getattr(parent or p, "_unsharded_param", None)
+        if target is None:
+            target = getattr(p, "_orig_param", None)
+        if (
+            isinstance(target, torch.Tensor)
+            and target.requires_grad
+            and id(target) not in seen
+        ):
+            seen.add(id(target))
+            targets.append(target)
+    return targets
+
+
+def _transform_grad_tensors(obj, fn, cache=None):
+    """Apply ``fn`` once per distinct grad-requiring tensor in nested containers.
+
+    Preserves concrete ``dict`` subclasses in place (e.g. HF ``ModelOutput``).
+    Traversal order is deterministic so two passes with fresh caches visit
+    tensors in the same order.
+    """
+    if cache is None:
+        cache = {}
+    if isinstance(obj, torch.Tensor):
+        if not obj.requires_grad:
+            return obj
+        tid = id(obj)
+        if tid not in cache:
+            cache[tid] = fn(obj)
+        return cache[tid]
+    if isinstance(obj, tuple):
+        items = [_transform_grad_tensors(x, fn, cache) for x in obj]
+        if all(new is old for new, old in zip(items, obj)):
+            return obj
+        return type(obj)(*items) if hasattr(obj, "_fields") else tuple(items)
+    if isinstance(obj, list):
+        items = [_transform_grad_tensors(x, fn, cache) for x in obj]
+        if all(new is old for new, old in zip(items, obj)):
+            return obj
+        return items
+    if isinstance(obj, dict):
+        for key in list(obj.keys()):
+            value = obj[key]
+            new_value = _transform_grad_tensors(value, fn, cache)
+            if new_value is not value:
+                obj[key] = new_value
+        return obj
+    if isinstance(obj, Mapping):
+        return {
+            key: _transform_grad_tensors(value, fn, cache)
+            for key, value in obj.items()
+        }
+    return obj
+
+
+def _ensure_backward_started(comm_ctx) -> None:
+    """Queue one final callback on the outer GraphTask of this backward pass.
+
+    ``_outer_task_id`` is always the GraphTask on which the root callback is
+    queued. Work running in nested GraphTasks (e.g. reentrant checkpoint
+    inner ``autograd.backward``) sees a different task id and defers to root.
+    """
+    if getattr(comm_ctx, "post_backward_final_callback_queued", False):
+        return
+    comm_ctx._outer_task_id = torch._C._current_graph_task_id()
+    comm_ctx.post_backward_final_callback_queued = True
+    Variable._execution_engine.queue_callback(
+        lambda: _root_post_backward_final_callback(comm_ctx)
+    )
+
+
 def _cast_fp_tensor(dtype: torch.dtype, obj):
     if isinstance(obj, torch.Tensor) and torch.is_floating_point(obj):
         if obj.dtype != dtype:
@@ -74,60 +166,64 @@ def _apply_to_tensors(fn, obj):
 
 
 class _DedicatedPreBackward(torch.autograd.Function):
-    """Autograd function that triggers parameter unshard before backward."""
+    """Autograd node that triggers parameter unshard before module backward."""
 
     @staticmethod
-    def forward(ctx, state: "DedicatedState", *tensors):
+    def forward(ctx, state: "DedicatedState", token, tensor):
         ctx.state = state
+        ctx.token = token
+        return tensor
+
+    @staticmethod
+    def backward(ctx, grad):
+        state = ctx.state
+        comm_ctx, group = state.comm_ctx, state.group
+        _ensure_backward_started(comm_ctx)
+        first_seen = ctx.token is not None and ctx.token not in state._seen_calls
+        if torch._C._current_graph_task_id() != comm_ctx._outer_task_id:
+            group._defer_to_root = True
+        elif ctx.token is not None:
+            state._seen_calls.add(ctx.token)
+        # Unshard: dispatch (no-op if already prefetched) + wait
+        group.unshard()
+        group.wait_for_unshard()
+        # Prefetch next layer's unshard once per module call (dispatch only)
+        if ctx.token is None or first_seen:
+            group._backward_prefetch()
+        return None, None, grad
+
+
+class _DedicatedPostBackward(torch.autograd.Function):
+    """One autograd node per module call tracking input-gradient completion.
+
+    Wraps *all* grad-requiring inputs of one module call in a single Function so
+    C++ ``compute_dependencies`` executes ``backward`` once per GraphTask only
+    after gradients to every wrapped input have been computed. No Python edge
+    counter is needed.
+    """
+
+    @staticmethod
+    def forward(ctx, state: "DedicatedState", token, *tensors):
+        ctx.state = state
+        ctx.token = token
         return tensors
 
     @staticmethod
     def backward(ctx, *grads):
         state = ctx.state
-        # First pre_backward of this backward pass queues the autograd-engine
-        # root callback once. Runs after the entire backward graph finishes
-        # and force-fires post_backward on any group whose fast path did not.
-        state._queue_root_post_backward_callback()
-        group = state.group
-        # Unshard: dispatch (no-op if already prefetched) + wait
-        group.unshard()
-        group.wait_for_unshard()
-        # Prefetch next layer's unshard (dispatch only, no wait)
-        group._backward_prefetch()
-        return (None,) + grads
-
-
-class _DedicatedPostBackward(torch.autograd.Function):
-    """Autograd function that triggers gradient reduce + reshard after backward.
-
-    Wraps INPUT tensors in pre_forward. In the autograd graph, this node sits
-    "upstream" of the module computation, so its backward fires AFTER the
-    module's backward has computed all parameter gradients.
-
-    This replaces the old register_hook + counter approach, which had CUDA
-    stream visibility issues causing sporadic NaN on multi-GPU.
-    """
-
-    @staticmethod
-    def forward(ctx, state: "DedicatedState", *tensors):
-        ctx.state = state
-        return tensors
-
-    @staticmethod
-    def backward(ctx, *grads):
-        ctx.state._run_post_backward()
-        return (None,) + grads
+        comm_ctx, group = state.comm_ctx, state.group
+        _ensure_backward_started(comm_ctx)
+        if torch._C._current_graph_task_id() != comm_ctx._outer_task_id:
+            group._defer_to_root = True
+        else:
+            if ctx.token is not None:
+                state._done_calls.add(ctx.token)
+            state._try_finish_backward()
+        return (None, None) + grads
 
 
 class DedicatedState:
-    """Manages hooks for dedicated parameters on a layer module.
-
-    Registers forward pre/post hooks and backward hooks:
-    - pre_forward: broadcast params (unshard) + register post-backward on inputs
-    - post_forward: reshard + record post-forward order + register pre-backward on outputs
-    - pre_backward: unshard + prefetch next layer (via _DedicatedPreBackward)
-    - post_backward: reduce grads + reshard (via _DedicatedPostBackward)
-    """
+    """Manages hooks for dedicated parameters on a layer module."""
 
     def __init__(
         self,
@@ -141,12 +237,22 @@ class DedicatedState:
         self.comm_ctx = comm_ctx
         self.reshard_after_forward = reshard_after_forward
         self._retain_unsharded_in_no_sync = False
+        # Per-outer-GraphTask readiness sets (monotonic within one GraphTask,
+        # cleared together in _root_post_backward_final_callback).
+        self._grad_targets = _tracked_grad_targets(group)
+        self._target_ids = frozenset(id(t) for t in self._grad_targets)
+        self._ready_targets: set[int] = set()
+        self._seen_calls: set[object] = set()
+        self._done_calls: set[object] = set()
+        # Per-forward-call LIFO stack matching _pre_forward and _post_forward.
+        self._call_tokens: list[Optional[object]] = []
+        group._defer_to_root = False
         # Linked by api.py for forward prefetch (next layer's group)
         self._next_group: Optional["DedicatedParamGroup"] = None
         self._next_groups: list["DedicatedParamGroup"] = []
 
         # Register self so the autograd-engine root callback can iterate all
-        # states and fire post_backward on any group whose fast path missed.
+        # states and fire post_backward on any group whose fast path did not.
         comm_ctx.all_states.append(self)
 
         # Register hooks (after FSDP2 hooks since FSDP2 uses prepend=True)
@@ -154,13 +260,17 @@ class DedicatedState:
             self._pre_forward, with_kwargs=True
         )
         self._post_forward_handle = module.register_forward_hook(self._post_forward)
+        self._post_accumulate_handles = [
+            target.register_post_accumulate_grad_hook(self._make_post_accumulate_hook(target))
+            for target in self._grad_targets
+        ]
 
     @dynamo_disable
     def _pre_forward(self, module: nn.Module, args, kwargs):
         """Dispatch broadcasts on broadcast_stream, wait, finalize params.
 
-        Also wraps an input tensor through _DedicatedPostBackward so that
-        gradient reduce + reshard fires after this module's backward.
+        Also wraps all grad-requiring inputs through one per-call
+        ``_DedicatedPostBackward`` node that tracks input-gradient completion.
         """
         if getattr(self.comm_ctx, "_parameter_retention_cleanup_error", None) is not None:
             self.comm_ctx.assert_no_parameter_retention("model forward")
@@ -171,10 +281,6 @@ class DedicatedState:
         ):
             self.comm_ctx.reset_post_forward_order()
 
-        # Phase C.3: consume any pending async replicate broadcast from
-        # the previous step BEFORE ``unshard`` reads ``_owned_data``.
-        # ``_pre_forward_wait`` is a no-op when the group is idle
-        # (1D mode or already-consumed event).
         self.group._pre_forward_wait()
         self.group.unshard()  # no-op if already unsharded or prefetched
         self.group.wait_for_unshard()  # no-op if already unsharded
@@ -182,9 +288,6 @@ class DedicatedState:
         if getattr(self.group, "_cast_forward_inputs", False) and param_dtype is not None:
             args = _apply_to_tensors(lambda x: _cast_fp_tensor(param_dtype, x), args)
             kwargs = _apply_to_tensors(lambda x: _cast_fp_tensor(param_dtype, x), kwargs)
-        # Forward prefetch: dispatch next layer's unshard (no wait).
-        # During activation-checkpoint recompute this hook runs inside backward;
-        # the next forward layer is not the next layer consumed by backward.
         if not _is_backward_pass():
             next_groups = self._next_groups
             if not next_groups and self._next_group is not None:
@@ -195,17 +298,20 @@ class DedicatedState:
                     prefetch=True,
                     allow_unready_publish_wait=(prefetch_idx == 0),
                 )
-        # Reset fast-path flag for this forward; backward will set it True
-        # either from the fast path or from the root callback.
-        self.group._post_backward_fired = False
+        # Reset fast-path flag for this forward (outside recompute); the
+        # per-backward root callback also resets it after each backward pass.
+        if not _is_backward_pass():
+            self.group._post_backward_fired = False
+        token: Optional[object] = None
         if torch.is_grad_enabled():
-            # Register post-backward hook on inputs (reduce + reshard after backward)
-            args, kwargs = self._register_post_backward(args, kwargs)
+            args, kwargs, token = self._register_post_backward(args, kwargs)
+        self._call_tokens.append(token)
         return args, kwargs
 
     @dynamo_disable
     def _post_forward(self, module: nn.Module, input, output):
-        """Reshard params (if enabled), record forward order, register pre-backward."""
+        """Reshard params (if enabled), record post-forward order, register pre-backward."""
+        token = self._call_tokens.pop() if self._call_tokens else None
         if self.reshard_after_forward:
             self.group.reshard()
 
@@ -213,9 +319,10 @@ class DedicatedState:
         if not _is_backward_pass():
             self.group._record_post_forward()
 
-        # Register pre-backward hook via autograd Function
+        # Wrap all grad-requiring outputs so every external backward path into
+        # this module's compute crosses a pre-backward node of this call.
         if torch.is_grad_enabled():
-            output = self._register_pre_backward(output)
+            output = self._register_pre_backward(output, token)
         output_dtype = getattr(self.group, "_output_dtype", None)
         if output_dtype is not None:
             output = _apply_to_tensors(
@@ -224,28 +331,64 @@ class DedicatedState:
             )
         return output
 
-    # ---- post-backward fast path + root callback -------------------------
+    # ---- post-backward readiness + root callback -------------------------
+
+    def _make_post_accumulate_hook(self, target: torch.Tensor):
+        """Bind a post-accumulate callback to one leaf target's identity."""
+        target_id = id(target)
+
+        def _hook(_param: torch.Tensor) -> None:
+            comm_ctx, group = self.comm_ctx, self.group
+            _ensure_backward_started(comm_ctx)
+            comm_ctx._any_grad_accumulated = True
+            if torch._C._current_graph_task_id() != comm_ctx._outer_task_id:
+                group._defer_to_root = True
+                return
+            self._ready_targets.add(target_id)
+            self._try_finish_backward()
+
+        return _hook
+
+    def _try_finish_backward(self) -> None:
+        """Run fast-path reduce + reshard once all group signals are complete.
+
+        The tracking sets grow monotonically during one GraphTask and reset only
+        at its root callback:
+        - every trainable group target accumulated into ``.grad``;
+        - every module call that entered backward finished all input grads.
+
+        Special groups (tied aliases, deferred sharded AdamW, inner-GraphTask
+        participation) defer to the outer root callback. Reduction and reshard
+        execute exclusively through ``_run_post_backward`` so rolling Stage-1
+        drain, retention and sharded-AdamW gates keep their single code path.
+        """
+        group = self.group
+        if group._post_backward_fired or not self._target_ids:
+            return
+        if (
+            not self._target_ids.issubset(self._ready_targets)
+            or not self._seen_calls.issubset(self._done_calls)
+            or getattr(group, "_defer_to_root", False)
+            or _group_defers_to_root(group)
+            or (
+                _defer_sharded_adamw_reduce_to_root()
+                and _group_has_sharded_adamw(group)
+            )
+        ):
+            return
+        self._run_post_backward()
 
     @dynamo_disable
     def _run_post_backward(self) -> None:
-        """Execute reduce + reshard. Idempotent per forward.
+        """Execute reduce + reshard. Idempotent per backward pass.
 
-        Called either from _DedicatedPostBackward.backward (fast path) or from
-        the autograd-engine root callback when no input required gradient or
-        was reachable through backward.
-
-        Phase 2: autograd writes .grad directly onto the persistent
-        ``_unsharded_param`` object, so no forward-time snapshot / transfer
-        step is needed — ``reduce_grads`` reads ``.grad`` in place.
+        Phase 2: autograd writes ``.grad`` directly onto the persistent
+        ``_unsharded_param`` object, so ``reduce_grads`` reads ``.grad`` in place.
 
         Rolling reduce drain (1-outstanding): before dispatching this group's
         reduce, wait only on the previously-dispatched group's Stage-1
-        shard-reduce event.  This mirrors FSDP2's inter-group
-        ``reduce_scatter_state.event`` wait: it bounds the lifetime of
-        shard-reduce input buffers, but does not wait the HSDP Stage-2
-        replicate reduce/all-reduce tail.  The full reduce tail remains an
-        optimizer dependency and is drained by the root callback or optimizer
-        prepare path.
+        shard-reduce event (or full reduce on legacy groups). Stage-2 tails are
+        drained by the root callback (legacy mode) or optimizer preparation.
         """
         if self.group._post_backward_fired:
             return
@@ -263,12 +406,8 @@ class DedicatedState:
             if wait_stage1 is not None:
                 wait_stage1()
             else:
-                # DDP and older backends have no Stage-2 split, so the full
-                # reduce wait is equivalent to FSDP2's buffer-safety wait.
                 prev.wait_for_reduce()
         self.group.reduce_grads()
-        # Retain only compute weights; reduce_grads still owns accumulation and
-        # clears live gradients. The synchronized backward keeps normal release.
         if not (
             getattr(self, "_retain_unsharded_in_no_sync", False)
             and not self.group.reduce_grads_enabled
@@ -278,117 +417,116 @@ class DedicatedState:
         self.group._post_backward_fired = True
 
     def _queue_root_post_backward_callback(self) -> None:
-        """Queue (at most once per backward) a callback that fires after the
-        entire backward graph finishes. Mirrors FSDP2's approach.
-        """
-        if self.comm_ctx.post_backward_final_callback_queued:
-            return
-        self.comm_ctx.post_backward_final_callback_queued = True
-        Variable._execution_engine.queue_callback(
-            lambda: _root_post_backward_final_callback(self.comm_ctx)
-        )
+        """Queue (at most once per GraphTask) the end-of-backward root callback."""
+        _ensure_backward_started(self.comm_ctx)
 
-    # ---- input/output wrapping (shallow scan, O(1) per call) -------------
+    # ---- input/output wrapping -------------------------------------------
 
     def _register_post_backward(self, args, kwargs):
-        """Wrap one input tensor through _DedicatedPostBackward if possible.
+        """Wrap all grad-requiring inputs of this call in one Function node.
 
-        Only scans the top level of args and kwargs (no recursion into nested
-        dict/list/tuple). For transformer layers this hits immediately on
-        args[0] = hidden_states. For modules whose grad-requiring tensors are
-        nested (e.g., a VLA batch dict), the fast path is skipped and the
-        autograd-engine root callback (queued in _DedicatedPreBackward) runs
-        post_backward at the end of the backward pass instead.
-
-        Only ONE tensor needs wrapping — autograd topologically orders the
-        Function's backward after all computation that produced it, which
-        includes all param-grad computations of this module.
+        Returns ``(new_args, new_kwargs, token)``; ``token`` is ``None`` when no
+        input requires grad (reduction then relies on post-accumulate hooks and
+        the outer root callback).
         """
-        # Scan args top level
-        for i, obj in enumerate(args):
-            if isinstance(obj, torch.Tensor) and obj.requires_grad:
-                wrapped = _DedicatedPostBackward.apply(self, obj)[0]
-                new_args = args[:i] + (wrapped,) + args[i + 1 :]
-                return new_args, kwargs
-        # Scan kwargs top level
-        for k, obj in kwargs.items():
-            if isinstance(obj, torch.Tensor) and obj.requires_grad:
-                wrapped = _DedicatedPostBackward.apply(self, obj)[0]
-                new_kwargs = dict(kwargs)
-                new_kwargs[k] = wrapped
-                return args, new_kwargs
-        # Shallow scan found nothing; rely on the root callback.
-        return args, kwargs
+        collected: list[torch.Tensor] = []
 
-    def _register_pre_backward(self, output):
-        """Wrap one output tensor through _DedicatedPreBackward (unshard trigger).
+        def _record(t: torch.Tensor) -> torch.Tensor:
+            collected.append(t)
+            return t
 
-        Shallow scan on the output to avoid pytree recursion on complex
-        returns. Transformer layers typically return a single tensor or a
-        short tuple; both cases are hit in O(1).
-        """
-        if isinstance(output, torch.Tensor):
-            if output.requires_grad:
-                return _DedicatedPreBackward.apply(self, output)[0]
-            return output
-        if isinstance(output, tuple):
-            for i, obj in enumerate(output):
-                if isinstance(obj, torch.Tensor) and obj.requires_grad:
-                    wrapped = _DedicatedPreBackward.apply(self, obj)[0]
-                    return output[:i] + (wrapped,) + output[i + 1 :]
-        elif isinstance(output, list):
-            for i, obj in enumerate(output):
-                if isinstance(obj, torch.Tensor) and obj.requires_grad:
-                    wrapped = _DedicatedPreBackward.apply(self, obj)[0]
-                    new_out = list(output)
-                    new_out[i] = wrapped
-                    return new_out
-        elif isinstance(output, dict):
-            for k, obj in output.items():
-                if isinstance(obj, torch.Tensor) and obj.requires_grad:
-                    wrapped = _DedicatedPreBackward.apply(self, obj)[0]
-                    # Mutate in place to preserve the concrete dict subclass
-                    # (e.g. HuggingFace ModelOutput, which provides attribute
-                    # access on top of dict). Building a new ``dict()`` loses
-                    # that — callers that do ``output.loss`` would break.
-                    output[k] = wrapped
-                    return output
-        return output
+        _transform_grad_tensors((args, kwargs), _record, cache={})
+        if not collected:
+            return args, kwargs, None
+        token = object()
+        wrapped = iter(_DedicatedPostBackward.apply(self, token, *collected))
+        new_args, new_kwargs = _transform_grad_tensors(
+            (args, kwargs), lambda _t: next(wrapped), cache={}
+        )
+        return new_args, new_kwargs, token
+
+    def _register_pre_backward(self, output, token=None):
+        """Wrap all grad-requiring output tensors through _DedicatedPreBackward."""
+        return _transform_grad_tensors(
+            output,
+            lambda t: _DedicatedPreBackward.apply(self, token, t),
+            cache={},
+        )
+
+
+def register_root_gradient_hooks(model: nn.Module, comm_ctx: DedicatedCommContext) -> None:
+    """Attach root-output tensor hooks to anchor the outer backward GraphTask.
+
+    Tensor hooks on root outputs fire at the start of the caller's backward
+    GraphTask before any reentrant-checkpoint child GraphTask runs, ensuring the
+    root final callback is queued on the outer task. Hooks only touch Python
+    state and queue callbacks, so they do no device-stream work.
+    """
+    if getattr(comm_ctx, "_root_gradient_hooks_registered", False):
+        return
+    comm_ctx._root_gradient_hooks_registered = True
+
+    def _root_output_hook(_grad: torch.Tensor) -> None:
+        _ensure_backward_started(comm_ctx)
+
+    def _attach_hook(tensor: torch.Tensor) -> torch.Tensor:
+        tensor.register_hook(_root_output_hook)
+        return tensor
+
+    def _root_forward_hook(_module: nn.Module, _args, output) -> None:
+        if torch.is_grad_enabled() and not _is_backward_pass():
+            _transform_grad_tensors(output, _attach_hook, cache={})
+
+    comm_ctx._root_forward_hook_handle = model.register_forward_hook(_root_forward_hook)
 
 
 def _root_post_backward_final_callback(comm_ctx: DedicatedCommContext) -> None:
-    """Run at the end of the backward pass (autograd engine callback).
+    """Run at the end of the outer backward GraphTask.
 
-    Two responsibilities:
-
-    1. Force-fire post_backward on any group whose fast path did not run
-       (e.g. when no input tensor required gradient, so
-       ``_DedicatedPostBackward.backward`` never executed).
-    2. Drain the full reduce tails before the optimizer step for legacy groups
-       that cannot split Stage-1 and Stage-2.  FSDP2/HSDP groups default to
-       delaying the full Stage-2 wait until per-group optimizer preparation;
-       backward only waits Stage-1 for buffer safety, following FSDP2.  This
-       lets late Stage-2 tails overlap with earlier groups' optimizer work and
-       post-step publish instead of forcing a hard end-of-backward barrier.
-
-    The two passes are intentionally separated: step 1's ``_run_post_backward``
-    calls may dispatch new reduces (updating ``last_reduced_group``), so the
-    drain in step 2 has to run *after* all dispatches are in flight.
+    1. Groups whose fast path already fired are skipped. Otherwise, for passes
+       that accumulated parameter gradients, reduce + reshard every remaining
+       group once (merging any prior ``no_sync`` accumulators) in static
+       ``all_states`` order. For input-only passes (``autograd.grad`` wrt inputs)
+       preserve prior ``no_sync`` accumulators and only reshard unsharded groups.
+    2. Drain full reduce tails for legacy groups that cannot split Stage-1 and
+       Stage-2. FSDP2/HSDP groups leave Stage-2 tails to per-group optimizer
+       preparation unless ``delay_stage2_to_optimizer`` is disabled.
+    3. Reset all per-backward tracking so ``retain_graph=True`` repeated
+       backwards and subsequent steps start from a clean state.
     """
     try:
         comm_ctx._in_root_post_backward = True
+        has_tracked = any(getattr(s, "_target_ids", None) for s in comm_ctx.all_states)
+        input_only_pass = has_tracked and not getattr(comm_ctx, "_any_grad_accumulated", False)
         for state in comm_ctx.all_states:
             if state.group._post_backward_fired:
+                continue
+            if input_only_pass:
+                if getattr(state.group, "_is_unsharded", False) and not (
+                    getattr(state, "_retain_unsharded_in_no_sync", False)
+                    and not getattr(state.group, "reduce_grads_enabled", True)
+                ):
+                    state.group.reshard()
                 continue
             state._run_post_backward()
         delay_stage2 = any(
             bool(getattr(state.group, "_delay_stage2_to_optimizer", False))
             for state in comm_ctx.all_states
         )
-        if not delay_stage2:
+        if not input_only_pass and not delay_stage2:
             for state in comm_ctx.all_states:
                 state.group.wait_for_reduce()
-        comm_ctx.last_reduced_group = None
     finally:
         comm_ctx._in_root_post_backward = False
+        comm_ctx.last_reduced_group = None
         comm_ctx.post_backward_final_callback_queued = False
+        comm_ctx._outer_task_id = None
+        comm_ctx._any_grad_accumulated = False
+        for state in comm_ctx.all_states:
+            state.group._post_backward_fired = False
+            if hasattr(state.group, "_defer_to_root"):
+                state.group._defer_to_root = False
+            for attr in ("_ready_targets", "_seen_calls", "_done_calls"):
+                tracking_set = getattr(state, attr, None)
+                if tracking_set is not None:
+                    tracking_set.clear()
