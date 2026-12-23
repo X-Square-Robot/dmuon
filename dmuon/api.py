@@ -26,7 +26,7 @@ from ._core.process_groups import (
     maybe_isolate_process_group,
     resolve_process_group_policy,
 )
-from ._core.state import DedicatedState
+from ._core.state import DedicatedState, register_root_gradient_hooks
 from ._core.tp import is_tp_sharded
 from .domain import OwnershipDomain, resolve_ownership_domains
 from .policy import ParamPolicyFn, resolve_param_policies
@@ -964,6 +964,7 @@ def dedicate_params(
 
     # Store comm_ctx on model for external access (e.g., reset in training loop)
     model._dedicated_comm_ctx = comm_ctx
+    register_root_gradient_hooks(model, comm_ctx)
 
     return result if result.matrix_owners else assignment
 
@@ -1168,6 +1169,7 @@ def dedicate_params_ddp(
     _link_forward_prefetch_states(model, all_states, comm_ctx)
 
     model._dedicated_comm_ctx = comm_ctx
+    register_root_gradient_hooks(model, comm_ctx)
     return assignment
 
 
@@ -1355,4 +1357,5 @@ def dedicate_params_ddp_tp(
     _link_forward_prefetch_states(model, all_states, comm_ctx)
 
     model._dedicated_comm_ctx = comm_ctx
+    register_root_gradient_hooks(model, comm_ctx)
     return assignment

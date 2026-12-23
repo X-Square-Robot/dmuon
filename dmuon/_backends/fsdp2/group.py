@@ -1153,12 +1153,17 @@ class DedicatedParamGroup:
             with self._device_module.stream(reduce_stream):
                 if getattr(self, "_matrix_params", None) is not None:
                     self._matrix_params.split_gradients()
+                # _accumulated_grad owns its storage and survives reshard, so it must
+                # still be flushed when the group was unused in the final sync pass;
+                # live .grad reads require an unsharded view as before.
                 normal_work = [
                     p
                     for p in self.params
                     if not _sharded_adamw_enabled(p)
-                    and p._is_unsharded
-                    and (_raw_grad(p) is not None or p._accumulated_grad is not None)
+                    and (
+                        p._accumulated_grad is not None
+                        or (p._is_unsharded and _raw_grad(p) is not None)
+                    )
                 ]
                 if normal_work:
                     with dist._coalescing_manager(group=dp_group, device=self.device):
