@@ -5,6 +5,7 @@ back to CPU Gloo (world_size=2) so the same cases run on CPU-only machines.
 """
 
 import copy
+import datetime
 import os
 import sys
 import tempfile
@@ -324,7 +325,130 @@ def _run_cases(rank, world, mesh, device):
     dist.barrier()
 
 
-def _worker(rank, world, store_path, backend, device_type):
+class _Issue27Toy(nn.Module):
+    """Two-Linear topology from issue #27 (non-square shapes make reduce order observable)."""
+
+    def __init__(self):
+        super().__init__()
+        self.a = nn.Linear(4, 4, bias=False)
+        self.b = nn.Linear(4, 8, bias=False)
+
+
+def _wrap_issue27_toy(model, mesh):
+    return dmuon.dedicate_params(
+        model,
+        mesh,
+        predicate=lambda name, p: p.ndim == 2,
+        hook_boundary_resolver=lambda name, _p: model.get_submodule(name.split(".")[0]),
+        owner_strategy="rank0",
+        route_hint_fn=lambda name, _p: "muon",
+    )
+
+
+def _run_input_requires_grad_cases(rank, world, mesh, device):
+    """Regression coverage for issue #27's fast-path vs root-fallback schedule divergence.
+
+    Every scenario below keeps all parameters connected to the loss on every rank
+    (both ``ref.a.weight.grad`` and ``ref.b.weight.grad`` are non-None on both ranks).
+    In issue #27's literal snippet, rank 1 executes ``hidden = hidden.detach()`` and
+    backprops only ``model.b(hidden)``, which cuts ``model.a`` out of rank 1's graph so
+    ``a.weight.grad is None`` on rank 1 (rank-asymmetric unused parameter, which
+    requires unused-parameter zero reduction and is outside this PR's scope).
+    Here ``b``'s input ``requires_grad`` still differs across ranks via ``detach()``,
+    while a small auxiliary term keeps ``a`` connected to the loss.
+    """
+    orig_reduce, orig_broadcast = dist.reduce, dist.broadcast
+    events = []
+
+    def rec_reduce(t, *args, **kwargs):
+        events.append(("reduce", tuple(t.shape)))
+        return orig_reduce(t, *args, **kwargs)
+
+    def rec_broadcast(t, *args, **kwargs):
+        events.append(("broadcast", tuple(t.shape)))
+        return orig_broadcast(t, *args, **kwargs)
+
+    dist.reduce = rec_reduce
+    dist.broadcast = rec_broadcast
+
+    def run_scenario(build_losses):
+        torch.manual_seed(1234)
+        model = _Issue27Toy().to(device)
+        ref = copy.deepcopy(model)
+        _wrap_issue27_toy(model, mesh)
+        events.clear()
+
+        losses = build_losses(model, ref, rank, device)
+        for loss, rloss in losses:
+            loss.backward()
+            rloss.backward()
+        _assert_dedicated_grads_match(model, ref, world, device)
+        assert ref.a.weight.grad is not None and ref.b.weight.grad is not None
+        dist.barrier()
+        gathered = [None] * world
+        dist.all_gather_object(gathered, list(events))
+        assert all(g == gathered[0] for g in gathered), (
+            f"real collective sequence differs across ranks: {gathered}"
+        )
+
+    def x_req_pair(model, ref, req_on_rank, dev):
+        x = torch.ones(2, 4, device=dev, requires_grad=req_on_rank)
+        xr = x.detach().clone().requires_grad_(req_on_rank)
+        return model.b(model.a(x)).sum(), ref.b(ref.a(xr)).sum()
+
+    def b_detached_pair(model, ref, rank_requires_grad, dev, multi=False, ckpt=False):
+        x = torch.ones(2, 4, device=dev, requires_grad=(rank == 0))
+        xr = x.detach().clone().requires_grad_(rank == 0)
+        h = model.a(x)
+        hr = ref.a(xr)
+        if multi:
+            h = model.a(x * 2.0) + h
+            hr = ref.a(xr * 2.0) + hr
+        b_in = h if rank == rank_requires_grad else h.detach()
+        b_in_r = hr if rank == rank_requires_grad else hr.detach()
+        if ckpt:
+            out = checkpoint(model.b, b_in, use_reentrant=False)
+            rout = checkpoint(ref.b, b_in_r, use_reentrant=False)
+        else:
+            out = model.b(b_in)
+            rout = ref.b(b_in_r)
+        return out.sum() + 0.25 * h.sum(), rout.sum() + 0.25 * hr.sum()
+
+    try:
+        # Both ranks request input grads.
+        run_scenario(lambda m, r, rk, d: [x_req_pair(m, r, True, d)])
+        # Neither rank requests input grads.
+        run_scenario(lambda m, r, rk, d: [x_req_pair(m, r, False, d)])
+        # Only x.requires_grad differs across ranks (graph stays connected).
+        run_scenario(lambda m, r, rk, d: [x_req_pair(m, r, rk == 0, d)])
+        # b's input requires_grad differs across ranks (rank 0 True vs rank 1 True).
+        run_scenario(lambda m, r, rk, d: [b_detached_pair(m, r, 0, d)])
+        run_scenario(lambda m, r, rk, d: [b_detached_pair(m, r, 1, d)])
+        # Repeated module calls across two dedicated groups with differing b input grad.
+        run_scenario(lambda m, r, rk, d: [b_detached_pair(m, r, 1, d, multi=True)])
+
+        # no_sync microbatches with varying local input requires_grad, then final sync pass.
+        def build_no_sync(m, r, rk, dev):
+            losses = []
+            for req in (True, False, True):
+                with dmuon.no_sync(m):
+                    loss, rloss = x_req_pair(m, r, rk == 0 and req, dev)
+                    loss.backward()
+                    rloss.backward()
+                losses.append((loss, rloss))
+            # Final sync microbatch (only this loss returned for outer backward).
+            return [b_detached_pair(m, r, 1, dev)]
+
+        run_scenario(build_no_sync)
+
+        # Non-reentrant checkpoint with differing b input requires_grad.
+        run_scenario(lambda m, r, rk, d: [b_detached_pair(m, r, 1, d, ckpt=True)])
+    finally:
+        dist.reduce = orig_reduce
+        dist.broadcast = orig_broadcast
+
+
+def _worker(rank, world, store_path, backend, device_type, case_fn):
     if device_type == "cuda":
         torch.cuda.set_device(rank)
         device = torch.device("cuda", rank)
@@ -346,35 +470,47 @@ def _worker(rank, world, store_path, backend, device_type):
         mesh_type = "cpu"
 
     store = dist.FileStore(store_path, world) if store_path is not None else None
-    dist.init_process_group(backend, store=store, rank=rank, world_size=world)
+    dist.init_process_group(
+        backend, store=store, rank=rank, world_size=world,
+        timeout=datetime.timedelta(seconds=60),
+    )
     try:
         mesh = device_mesh.init_device_mesh(mesh_type, (world,))
-        _run_cases(rank, world, mesh, device)
+        case_fn(rank, world, mesh, device)
     finally:
         dist.destroy_process_group()
 
 
-def test_shared_param_grad_readiness():
+def _run_backend_suite(case_fn):
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         world = int(os.environ["WORLD_SIZE"])
         rank = int(os.environ["RANK"])
         if cuda_is_available():
-            _worker(rank, world, None, "nccl", "cuda")
+            _worker(rank, world, None, "nccl", "cuda", case_fn)
         elif getattr(torch, "npu", None) is not None and torch.npu.is_available():
-            _worker(rank, world, None, "hccl", "npu")
+            _worker(rank, world, None, "hccl", "npu", case_fn)
         else:
-            _worker(rank, world, None, "gloo", "cpu")
+            _worker(rank, world, None, "gloo", "cpu", case_fn)
         return
 
     with tempfile.TemporaryDirectory() as td:
         store_path = os.path.join(td, "store")
         if cuda_is_available():
-            mp.spawn(_worker, args=(2, store_path, "nccl", "cuda"), nprocs=2, join=True)
+            mp.spawn(_worker, args=(2, store_path, "nccl", "cuda", case_fn), nprocs=2, join=True)
         elif getattr(torch, "npu", None) is not None and torch.npu.is_available():
-            mp.spawn(_worker, args=(2, store_path, "hccl", "npu"), nprocs=2, join=True)
+            mp.spawn(_worker, args=(2, store_path, "hccl", "npu", case_fn), nprocs=2, join=True)
         else:
-            mp.spawn(_worker, args=(2, store_path, "gloo", "cpu"), nprocs=2, join=True)
+            mp.spawn(_worker, args=(2, store_path, "gloo", "cpu", case_fn), nprocs=2, join=True)
+
+
+def test_shared_param_grad_readiness():
+    _run_backend_suite(_run_cases)
+
+
+def test_input_requires_grad_schedule_consistency():
+    _run_backend_suite(_run_input_requires_grad_cases)
 
 
 if __name__ == "__main__":
     test_shared_param_grad_readiness()
+    test_input_requires_grad_schedule_consistency()
